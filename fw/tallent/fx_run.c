@@ -349,6 +349,126 @@ static void eq_group(s32 (*x)[8], u32 g, u32 frames, u32 glide, const struct eq_
         if (run >> f & 1) st(&x[f][4 * g], sel(gliding ? use[f] : m, vqshlq_n_s32(w[f], 3), dry[f]));
 }
 
+/* ---- MIX ONE zone sets ---- */
+
+/* A lane with zone overrides plays zone[lane][zsel[lane]] of the banks, picked
+ * here at the note's first frame: the lane's current coefficients take that
+ * set at once (no glide, no wait for the foreground), its filter and EQ
+ * state carry over (an EQ coming on starts from clear history, as the mask
+ * stopped it seeing samples), and the foreground's later changes to the set glide as
+ * any bank's do. An Off filter set holds the vectors of the last On one; the
+ * filter's wet level goes to its end at once, not through its fade. */
+static u8 zsel[8], zlast[8], zon_was;
+static struct eq_group eq_view[2];
+static struct filter_bank filter_view;
+
+static const s32 *filter_zone_row(const struct filter_bank *fb, u32 ch, s32 *off)
+{
+    const s32 *row = fb->zone[ch][zsel[ch]];
+    if (row[FILTER_VECTOR_MASK]) {
+        zlast[ch] = (u8)(zsel[ch] + 1);
+        return row;
+    }
+    if (!zlast[ch]) return row;
+    const s32 *last = fb->zone[ch][zlast[ch] - 1];
+    for (u32 n = 0; n < FILTER_VECTORS; ++n) off[n] = last[n];
+    off[FILTER_VECTOR_MASK] = 0;
+    return off;
+}
+
+/* The views are the active banks with the zone lanes replaced, rebuilt when a
+ * bank is taken and patched per lane at a zone swap. */
+static const struct eq_bank *eq_view_of;
+static const struct filter_bank *filter_view_of;
+
+static void eq_view_lane(const struct eq_bank *eb, u32 ch)
+{
+    const struct eq_zone_set *set = &eb->zone[ch][zsel[ch]];
+    struct eq_group *g = &eq_view[ch >> 2];
+    g->mask[ch & 3] = set->mask;
+    for (u32 sec = 0; sec < 5; ++sec)
+        for (u32 c = 0; c < 5; ++c) g->coefficient[sec][c][ch & 3] = set->coefficient[sec][c];
+}
+
+static void filter_view_lane(const struct filter_bank *fb, u32 ch)
+{
+    s32 hold[FILTER_VECTORS];
+    const s32 *row = filter_zone_row(fb, ch, hold);
+    const u32 g = ch >> 2;
+    u32 moves = 0;
+    for (u32 n = 0; n < FILTER_VECTORS; ++n) filter_view.vector[g][n][ch & 3] = row[n];
+    for (u32 l = 0; l < 4; ++l) moves |= (u32)filter_view.vector[g][FILTER_VECTOR_DYNAMIC_MASK][l];
+    filter_view.vector[g][FILTER_VECTOR_FLAGS][FILTER_FLAG_DYNAMIC] = moves != 0;
+}
+
+static void views(const struct eq_bank *eb, const struct filter_bank *fb, const struct eq_group **eg,
+                  const struct filter_bank **fv)
+{
+    *eg = eb ? eb->group : 0;
+    if (eb && eb->zany) {
+        if (eq_view_of != eb) {
+            eq_view[0] = eb->group[0];
+            eq_view[1] = eb->group[1];
+            for (u32 ch = 0; ch < 8; ++ch)
+                if (eb->zm[ch]) eq_view_lane(eb, ch);
+            eq_view_of = eb;
+        }
+        *eg = eq_view;
+    } else {
+        eq_view_of = 0;
+    }
+    *fv = fb;
+    if (fb && fb->zany) {
+        if (filter_view_of != fb) {
+            memcpy(filter_view.vector, fb->vector, sizeof(fb->vector));
+            for (u32 ch = 0; ch < 8; ++ch)
+                if (fb->zm[ch]) filter_view_lane(fb, ch);
+            filter_view_of = fb;
+        }
+        *fv = &filter_view;
+    } else {
+        filter_view_of = 0;
+    }
+}
+
+static void eq_snap(const struct eq_bank *eb, u32 ch)
+{
+    const struct eq_zone_set *set = &eb->zone[ch][zsel[ch]];
+    struct eq_history_group *h = &eq_fixed_data[ch >> 2];
+    const u32 l = ch & 3;
+    const u32 engage = !h->mask[l] && set->mask;
+    h->mask[l] = set->mask;
+    for (u32 sec = 0; sec < 5; ++sec) {
+        if (engage)
+            for (u32 n = 0; n < 5; ++n) h->section[sec].history[n][l] = 0;
+        for (u32 c = 0; c < 5; ++c) {
+            h->section[sec].coefficient[c][l] = set->coefficient[sec][c];
+            eq_steps[ch >> 2][sec][c][l] = 0;
+        }
+    }
+}
+
+static void filter_snap(const struct filter_bank *fb, u32 ch)
+{
+    s32 hold[FILTER_VECTORS];
+    const s32 *row = filter_zone_row(fb, ch, hold);
+    const u32 g = ch >> 2, l = ch & 3;
+    filter_state[g][ST_WET][l] = row[FILTER_VECTOR_MASK] ? INT32_MAX : 0;
+    if (!row[FILTER_VECTOR_MASK]) return;
+    for (u32 i = 0; i < 21; ++i) filter_current[g][i][l] = row[published_of(i)];
+}
+
+static void run_range(s32 (*x)[8], u32 n, u32 glide, const struct eq_bank *eb, const struct filter_bank *fb)
+{
+    const struct eq_group *eg;
+    const struct filter_bank *fv;
+    views(eb, fb, &eg, &fv);
+    for (u32 g = 0; g < 2; ++g) {
+        if (fv) filter_group(x, g, n, fv);
+        if (eg) eq_group(x, g, n, glide, &eg[g]);
+    }
+}
+
 /* Called from the engine (fw/src/fx.c) once a block: x[frame][channel],
  * updated in place. */
 void ta_fx_run(s32 (*x)[8], u32 frames)
@@ -369,9 +489,47 @@ void ta_fx_run(s32 (*x)[8], u32 frames)
     const struct filter_bank *fb = filter_mailbox.active;
     const struct eq_bank *eb = eq_mailbox.active;
     u32 glide = eq_mailbox.remaining;
-    for (u32 g = 0; g < 2; ++g) {
-        if (fb) filter_group(x, g, frames, fb);
-        if (eb) eq_group(x, g, frames, glide, &eb->group[g]);
+    struct { u8 frame, ch; } ev[8];
+    u32 nev = 0, zon = 0;
+    if ((eb && eb->zany) || (fb && fb->zany)) {
+        for (u32 ch = 0; ch < 8; ++ch) {
+            const u32 m = eb && eb->zm[ch] ? eb->zm[ch] : fb ? fb->zm[ch] : 0;
+            if (!m) continue;
+            zon |= 1u << ch;
+            const u32 z = ta_zone(m - 1);
+            if (!(zon_was >> ch & 1)) {
+                zsel[ch] = (u8)z;
+                zlast[ch] = 0;
+            } else if (z != zsel[ch]) {
+                const u32 f = ta_zone_frame(m - 1) < frames ? ta_zone_frame(m - 1) : 0;
+                u32 k = nev++;
+                for (; k && ev[k - 1].frame > f; --k) ev[k] = ev[k - 1];
+                ev[k].frame = (u8)f;
+                ev[k].ch = (u8)ch;
+            }
+        }
     }
-    if (eb) eq_mailbox.remaining = glide > frames ? glide - frames : 0;
+    zon_was = (u8)zon;
+    u32 start = 0;
+    for (u32 k = 0; k < nev; ++k) {
+        if (ev[k].frame > start) {
+            const u32 n = ev[k].frame - start;
+            run_range(x + start, n, glide, eb, fb);
+            glide = glide > n ? glide - n : 0;
+            start = ev[k].frame;
+        }
+        const u32 ch = ev[k].ch;
+        const u32 m = (eb && eb->zm[ch] ? eb->zm[ch] : fb->zm[ch]) - 1u;
+        zsel[ch] = (u8)ta_zone(m);
+        if (eb && eb->zm[ch]) {
+            eq_snap(eb, ch);
+            if (eq_view_of == eb) eq_view_lane(eb, ch);
+        }
+        if (fb && fb->zm[ch]) {
+            filter_snap(fb, ch);
+            if (filter_view_of == fb) filter_view_lane(fb, ch);
+        }
+    }
+    if (frames > start) run_range(x + start, frames - start, glide, eb, fb);
+    if (eb) eq_mailbox.remaining = eq_mailbox.remaining > frames ? eq_mailbox.remaining - frames : 0;
 }

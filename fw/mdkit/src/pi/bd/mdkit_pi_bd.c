@@ -12,7 +12,7 @@
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_bd_defaults[MDKIT_MAX_CONTROLS] = {
-    64, 35, 100, 0, 127, 100, 64, 64
+    80, 26, 127, 96, 29, 122, 0, 0
 };
 
 
@@ -1032,7 +1032,8 @@ static void bd_render(void *state, float *out, unsigned frames) {
         s->phase_hi = 0x142291;
         s->attack = 0x7fffac;
       }
-      bd_block(s);
+      if (s->events.triggered)
+        bd_block(s);
       s->pos = 0;
     }
     unsigned n = 32 - s->pos;
@@ -1044,9 +1045,39 @@ static void bd_render(void *state, float *out, unsigned frames) {
     frames -= n;
   }
 }
-static const char *const names[] = {"PTCH", "DEC",  "HARD",
-                                    "HAMR", "TENS", "DAMP"};
+/* HARD (slot 2) is not exposed: the Machinedrum (OS 1.63) never reads its
+ * word. Controls are PTCH DEC HAMR TENS DAMP -> slots 0 1 3 4 5. */
+static const char *const names[] = {"PTCH", "DEC", "HAMR", "TENS", "DAMP"};
+static const unsigned char ui_defaults[] = {80, 26, 96, 29, 122};
+static void pi_latch(void *state)
+{
+  mdkit_pi_bd *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  bd_controls(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  bd_target(state, i < 2 ? i : i + 1, v);
+  if (!((mdkit_pi_bd *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_bd *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    bd_controls(s);
+}
 const mdkit_voice mdkit_voice_pi_bd = {
-    "PI-BD", 64,        6,          names,    sizeof(mdkit_pi_bd),
-    bd_init, bd_target, bd_trigger, bd_render, mdkit_pi_bd_defaults
+    "PI-BD", 64, 5, names, sizeof(mdkit_pi_bd), bd_init, pi_set, bd_trigger, bd_render, ui_defaults, pi_idle, pi_latch
 };

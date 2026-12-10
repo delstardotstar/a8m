@@ -2,12 +2,13 @@
  * TRX-CP standalone synthesis voice.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_cp.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_cp_defaults[MDKIT_MAX_CONTROLS] = {
-    50, 100, 7, 127, 40, 64, 0, 90
+    64, 64, 127, 64, 64, 32, 32, 64
 };
 #define trx_cp_MD_MASK24 UINT32_C(0xffffff)
 #define trx_cp_MD_MASK48 UINT64_C(0xffffffffffff)
@@ -107,15 +108,7 @@ static inline double trx_cp_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_cp_trx_model_offset_a_c[30]={-232.399680398,153.649305252,-56.7606534091,23.5448649658,-10.6578480114,4.79767127404,-81.056751598,22.7077837039,-2.96244673295,0.299532376803,0.0532892400568,-0.0105212089343,-39.1668372957,14.9894597998,-2.21767366486,0.405478971463,-0.0117738691504,0.138342962517,-15.9882689259,7.39288842873,-1.35951208431,0.190096146761,0.00637058241878,-0.116429618127,-5.5138140884,3.0706297243,-0.547032748071,0.15553066531,0.0144368154093,-0.0443455945788};
-static const double trx_cp_trx_model_offset_b_c[13]={-357.643862343,-265.373321533,59.3405978631,-17.7956076723,5.97881763422,-2.11982610249,0.784178870543,-0.267558388544,0.0889657720231,0.0650633677486,0.00493977326511,-0.0123225741715,-0.021290158449};
-static inline int trx_model_offset(unsigned i) {
-    if(i>=128) return (int)trx_model_round(trx_cp_trx_model_cheb(trx_cp_trx_model_offset_b_c,13,2.0*(i-128)/127.0-1.0));
-    unsigned part=i<8?0:i<16?1:i<32?2:i<64?3:4;
-    static const unsigned trx_cp_bounds[]={0,8,16,32,64,128};
-    unsigned lo=trx_cp_bounds[part],hi=trx_cp_bounds[part+1];
-    return (int)trx_model_round(trx_cp_trx_model_cheb(trx_cp_trx_model_offset_a_c+part*6,6,2.0*(i-lo)/(hi-lo-1)-1.0));
-}
+static inline int trx_model_offset(unsigned i) { return mdkit_law_trx_offset[i]; }
 static uint32_t trx_cp_trx_model_memory_calc(unsigned i) {
     if(i<256) return (uint32_t)trx_model_offset(i)&0xffffffu;
     unsigned x=i<4352?i-256:i-4352;
@@ -157,11 +150,8 @@ static inline double trx_cp_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_cp_trx_model_room_fit[6]={11.979709774543092,-0.73214836196116828,-0.0013655690927017951,0.00016527944454415415,-1.4301789011970526e-05,1.3929757696795704e-06};
 static inline uint32_t trx_cp_trx_model_room_decay(unsigned raw) {
-    unsigned q=raw>16383?63:raw>>8;
-    double x=2.0*q/63.0-1.0;
-    return trx_cp_trx_model_word(8388608.0-trx_cp_trx_model_exp(trx_cp_trx_model_cheb(trx_cp_trx_model_room_fit,6,x)));
+    return mdkit_law_decay[85u+(raw>16383?63u:raw>>8)];
 }
 
 static uint32_t trx_cp_room_decay(unsigned i){return trx_cp_trx_model_room_decay(i); }
@@ -284,5 +274,31 @@ static void trx_cp_cp_block(mdkit_trx_cp*s){
 }
 static void trx_cp_cp_render(void*state,float*out,unsigned frames){mdkit_trx_cp*s=state;while(frames){if(!s->pos){trx_cp_cp_boundary(s);trx_cp_cp_block(s);}unsigned n=32-s->pos;if(n>frames)n=frames;for(unsigned i=0;i<n;++i)out[i]=s->triggered?((float)trx_cp_md_s24(s->block[s->pos+i])/8388608.0f):0.0f;out+=n;frames-=n;s->pos=(s->pos+n)&31;}}
 static const char*const trx_cp_names[8]={"CLPY","TONE","HARD","RICH","RATE","ROOM","RSIZ","RTUN"};
-const mdkit_voice mdkit_voice_trx_cp={"TRX-CP",19,8,trx_cp_names,sizeof(mdkit_trx_cp),trx_cp_cp_init,trx_cp_cp_set,trx_cp_cp_trigger,trx_cp_cp_render, mdkit_trx_cp_defaults
+static void trx_latch(void *state)
+{
+  mdkit_trx_cp *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->target_mask & (1u << i))
+      c->target[i] = (float)s->queued_targets[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->target_mask = 0;
+  c->pending_valid = 0;
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_cp_cp_set(state, i, v);
+  if (!((mdkit_trx_cp *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_cp *s = state;
+  while (blocks--)
+    trx_cp_cp_boundary(s);
+}
+const mdkit_voice mdkit_voice_trx_cp = {
+    "TRX-CP", 19, 8, trx_cp_names, sizeof(mdkit_trx_cp), trx_cp_cp_init, trx_set, trx_cp_cp_trigger, trx_cp_cp_render, mdkit_trx_cp_defaults, trx_idle, trx_latch
 };

@@ -150,14 +150,23 @@ struct zone_cfg {
     uint8_t side;               /* plane of a stereo sample (Stereo/Right: the other) */
     uint8_t beats;              /* Time Lock: the loop's beats, 0 Auto (Tallent) */
     uint16_t smp;               /* samples[] index + 1 (the loaded folder's), 0 = none */
+    uint8_t machine;            /* voices[] index; 0 = the sampler (smp) */
+    uint8_t ctrl[CONTROLS];
+    struct mod mod[CONTROLS];   /* routes of ctrl[], D_CTRL + i */
     struct eq_value eq;         /* the zone's own when override (Tallent) */
     struct filter_value filter;
 };
+#ifndef __cplusplus
+_Static_assert(sizeof(struct zone_cfg) % 4 == 0, "zones are copied in words");
+#endif
+
+/* A zone is a sample zone or a machine zone, never both. */
+#define ZONE_LIVE(z) ((z)->smp || (z)->machine)
 
 /* Sampler CV routes besides PitchCV/BitsMod/PanMod/MixMod. */
 enum smod {
     SM_LINFM, SM_EXPFM, SM_PHASE, SM_PMINDEX, SM_ALIAS, SM_LINAM, SM_EXPAM,
-    SM_ATTACK, SM_RELEASE, SM_SSTART, SM_SEND, SM_LSTART, SM_LLEN, SM_DELAY, SM_COUNT
+    SM_ATTACK, SM_RELEASE, SM_SSTART, SM_SEND, SM_LSTART, SM_LLEN, SM_DELAY, SM_WIDTH, SM_COUNT
 };
 
 /* START DELAY (ours): 0.1 ms, 0..SDELAY_MAX; the UI steps 0.1 ms to 10 ms,
@@ -198,6 +207,17 @@ enum { PM_CH1, PM_LEFT = CHANNELS, PM_RIGHT, PM_CV, PM_SRC_COUNT };
 enum { LOOP_OFF, LOOP_NORMAL, LOOP_GATED };
 enum { ZSEL_GATE, ZSEL_CONT, ZSEL_RANDOM, ZSEL_ADVANCE };
 
+/* ZONE SETUP (ours). RANGE: the span the zones' voltages lay out over
+ * (SPLIT: the zones' own MinVoltages). HOLD, MIX: what a note keeps and how
+ * zones sound together. STEP (ADVANCE) and BY (RANDOM) pick between stock's
+ * zone-index behaviour and voltages. */
+enum { ZR_PM5, ZR_0_5, ZR_SPLIT };
+enum { ZH_NONE, ZH_PITCH, ZH_ALL };
+enum { ZX_ONE, ZX_XFADE, ZX_ALL };
+enum { ZS_ZONE, ZS_VOLT };
+enum { ZB_ZONE, ZB_VOLT };
+#define ZWIDTH_DEFAULT 100
+
 struct sampler_cfg {
     uint32_t attack, release;   /* 0.1 ms */
     uint8_t play_mode, loop_mode, loop_is_end, reverse;
@@ -208,6 +228,8 @@ struct sampler_cfg {
     uint8_t rev_cv;             /* CV source: flips the direction while high (ours) */
     int16_t pm_index;           /* hundredths, 0..100 */
     uint16_t start_delay;       /* 0.1 ms (ours) */
+    uint8_t range, hold, zmix, width, stepm, rby;   /* ZONE SETUP; width 0..100 */
+    int16_t step;               /* 0.01 V, used by ZS_VOLT */
     struct mod mod[SM_COUNT];
     struct zone_cfg zone[ZONES];
 };
@@ -220,20 +242,26 @@ enum pofs {
     PO_EQGAIN, PO_CTRL = PO_EQGAIN + 3, PO_COUNT = PO_CTRL + CONTROLS
 };
 
+/* The wave list of a WAVE-family machine (VF_WAVES): the picked files, in
+ * order, as samples[] index + 1 (as zone_cfg.smp). Each file cuts into one or
+ * more waves (wavecvt.h) that fill the machine's slots in order, so there
+ * are at most WAVE_FILES_MAX files of use. */
+#define WAVE_FILES_MAX  64
+
 struct channel_cfg {
-    uint8_t machine;            /* voices[] index, 0 = off */
     uint8_t mix_on;
     uint8_t mode;
-    uint8_t ctrl[CONTROLS];
     uint8_t auto_trig;          /* Trigger On Select: fires when its preset is selected */
     int16_t pitch, level, pan, mix, bits;
-    struct mod mod[D_COUNT];
+    struct mod mod[D_CTRL];
     struct sampler_cfg s;
     struct eq_value eq;
     struct filter_value filter;
     struct grain_value grain;
     struct timelock_value tl;
     int16_t ofs[PO_COUNT];      /* Stereo/Right only */
+    uint8_t nwave_files;
+    uint16_t wave_files[WAVE_FILES_MAX];
 };
 
 static inline void channel_fx_defaults(struct channel_cfg *c)
@@ -256,6 +284,7 @@ static inline void sampler_defaults(struct sampler_cfg *s)
 {
     memset(s, 0, sizeof(*s));
     s->release = 1000;
+    s->width = ZWIDTH_DEFAULT;
     for (int i = 0; i < SM_COUNT; i++) {
         s->mod[i].amt = 100;
     }
@@ -314,9 +343,24 @@ int preset_has_offsets(const struct channel_cfg *c);
  * plus offset o, clamped (o = 0: v as it is). */
 void preset_offset_range(int k, int machine, int *lo, int *hi);
 int preset_offset_apply(int k, int machine, int v, int o);
+/* Zone 1's machine (0: a sample zone or none). */
+int preset_machine(const struct channel_cfg *c);
+int preset_mixed(const struct channel_cfg *c);
+/* The route of destination d (D_CTRL + i: zone 1's control i). */
+struct mod *preset_mod(struct channel_cfg *c, int d);
+/* Makes z a machine zone (0: a sample zone with no sample): the voice's
+ * default controls, routes Off/1.00. */
+void preset_zone_set_source(struct zone_cfg *z, int machine);
+/* Copies the ZONE SETUP fields (range, hold, zmix, width, stepm, step, rby
+ * and the SM_WIDTH route): a Stereo/Right channel always holds its master's. */
+void preset_copy_setup(struct sampler_cfg *to, const struct sampler_cfg *from);
+/* The whole channel becomes one source: zone 1 gets it with minv -500 and,
+ * for a machine, zones 2..8 are cleared; the play-mode default follows.
+ * Zone picks (zone 1 included) belong to preset_zone_set_source, which
+ * leaves the other zones alone. Machine 0 only resets a machine zone 1. */
 void preset_set_machine(struct channel_cfg *c, int machine);
-/* Removes the zones playing sample smp (samples[] index + 1), closing the
- * gaps; the number removed. */
+/* Removes the zones playing sample smp (samples[] index + 1), and empties its
+ * entries in wave lists (the slot stays, silent: later files keep theirs); the number changed. */
 int preset_drop_sample(struct preset *p, unsigned smp);
 
 #endif

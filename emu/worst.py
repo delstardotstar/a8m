@@ -10,7 +10,8 @@ block overall, the worst trigger block, the block after it and the worst
 other block (all after the first PROFILE_EVERY blocks: the first trigger is
 cold), and the costliest functions of the worst warm block (NFN, default
 14; COLD=1 includes the cold blocks; HW=1 adds emu/plugin/uncached.c;
-MEANFN=N the N costliest functions over all warm blocks; FNLINES=fn,... splits
+WARM_FROM=N spans: warm from span N, not PROFILE_EVERY (profile 91's later
+first triggers); MEANFN=N the N costliest functions over all warm blocks; FNLINES=fn,... splits
 those functions by source line).
 PROFILE 92 with CARD=<image> plays the card's last folder and preset (its
 A8M-PREFS.YML), all 8 channels hit together.
@@ -33,6 +34,7 @@ ab = int((re.findall(r'AUDIO_BLOCK=(\d+)', ' '.join(extra))
                                                                      '..', 'fw', 'src', 'audio.h')).read()))[0])
 per = 32 // ab  # blocks per 32 frames; PROFILE_EVERY counts 32-frame spans
 every *= per
+warm_from = int(os.environ.get('WARM_FROM', 0)) * per or every    # spans; later than every when a later trigger is cold too
 qb = os.path.join(vc.root, 'ref', 'qemu', 'build')
 build = os.path.join(vc.root, 'tmp', 'worst', name)
 subprocess.run(['make', '-s', '-C', vc.fw, f'BUILD={build}', f'PROFILE_VOICE={profile}', '-j8'] + extra,
@@ -76,7 +78,7 @@ p = subprocess.Popen([vc.qemu, '-M', 'assimil8or', '-display', 'none', '-serial'
                      + (['-drive', f'if=sd,index=1,format=raw,file={os.path.abspath(os.environ["CARD"])}']
                         if os.environ.get('CARD') else [])
                      + ['-plugin', f'{qb}/libblockcost.dylib,costs={build}/costs.txt,mark={mark:x},out={out}'
-                                     + ('' if os.environ.get('COLD') else f',from={every}')],
+                                     + ('' if os.environ.get('COLD') else f',from={warm_from}')],
                      env=dict(os.environ, A8_AUDIO_DIR=work, A8_TIMESCALE='1'), cwd=work,
                      stdout=open(os.path.join(work, 'qemu.log'), 'w'), stderr=subprocess.STDOUT)
 try:
@@ -112,7 +114,7 @@ def us(c):
     return c / vc.MHZ * per     # per 32 frames (667 us): a block's cost x 32 / AUDIO_BLOCK
 
 
-warm = [(b % every, c) for b, c in wins if b >= every]
+warm = [(b % every, c) for b, c in wins if b >= warm_from]
 trig = max(c for k, c in warm if k == 0)
 after = max((c for k, c in warm if k == 1), default=0)
 steady = [c for k, c in warm if k > 1]
@@ -122,14 +124,14 @@ print(f'{name}: {len(wins)} blocks, mean {us(sum(c for _, c in wins) / len(wins)
 if per > 1:
     spans = [sum(c for _, c in wins[i:i + per]) for i in range(0, len(wins) - per + 1, per)]
     print(f'  AUDIO_BLOCK {ab}: figures are x{per} (per 32 frames); worst 32-frame span'
-          f' {us(max(spans[every // per:])) / per:.0f}, mean {us(sum(spans) / len(spans)) / per:.0f}')
-tops = sorted((t for t in tops if t[0] >= every or os.environ.get('COLD')), key=lambda t: -t[1])
+          f' {us(max(spans[warm_from // per:])) / per:.0f}, mean {us(sum(spans) / len(spans)) / per:.0f}')
+tops = sorted((t for t in tops if t[0] >= warm_from or os.environ.get('COLD')), key=lambda t: -t[1])
 for b, total, fns in tops[:1]:
     print(f'  block {b} ({b % every} after a trigger): {us(total):.0f} us')
     for j, c in sorted(fns.items(), key=lambda kv: -kv[1])[:int(os.environ.get('NFN', 14))]:
         print(f'    {us(c):7.1f} us  {syms[j][2] if j < len(syms) else "?"}')
 if sums and os.environ.get('MEANFN'):
-    n = sum(1 for b, _ in wins if b >= (0 if os.environ.get('COLD') else every))
+    n = sum(1 for b, _ in wins if b >= (0 if os.environ.get('COLD') else warm_from))
     print(f'  mean per 32 frames over {n} blocks:')
     for j, c in sorted(sums.items(), key=lambda kv: -kv[1])[:int(os.environ['MEANFN'])]:
         print(f'    {us(c / n):7.1f} us  {syms[j][2] if j < len(syms) else "?"}')

@@ -9,8 +9,8 @@
  * usage: levels VOICE [RANDOM_CASES [SEED]]  (see levels.sh)
  * Prints one tab-separated line: id name worst_peak case default_peak
  * default_rms p50 p95 (raw; peaks over cases; rms = loudest 100 ms), then
- * the gain the level rule gives (default peak 1.0, RMS at most
- * VOICE_RMS_CAP), the voice's gain, its default peak and RMS after gain
+ * the gain the level rule gives (peak 1.0 at the voice's default settings,
+ * or at its norm_set settings; RMS at most VOICE_RMS_CAP), the voice's gain, its default peak and RMS after gain
  * and voice_clip (dBFS at level 0) and the worst peak into the clipper (dB). */
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +18,7 @@
 #include <string.h>
 #include "voices.h"
 #include "mdkit_tables.h"
+#include "wavecvt.h"
 
 #define RATE    44100
 #define CHUNK   117             /* about one engine block at 44.1 kHz */
@@ -28,6 +29,17 @@ struct cas {
     uint8_t a[8], b[8];
     int pa, pb;                 /* cents */
     unsigned t1, t2;            /* frames before / after the retrigger */
+};
+
+/* Voices whose rule gain is measured at settings other than their defaults
+ * (progress.md Decisions, "Voice levels"): the default has no headroom for
+ * the controls that add to it. Unlisted controls stay at their defaults. */
+static const struct {
+    const char *voice, *param;
+    uint8_t value;
+} norm_set[] = {
+    { "SW-PULSE", "PW", 64 },
+    { "SW-PULSE", "SUB1", 32 },
 };
 
 static const struct voice_desc *vd;
@@ -93,11 +105,51 @@ static float play(unsigned frames, float peak, double *rms)
     return peak;
 }
 
+/* A wave machine plays the built-in waves, as a channel with an empty wave list does. */
+static struct wave_set builtin(unsigned kind)
+{
+    static int16_t table[WAVE_TABLES * WAVE_POINTS];
+    static struct bank_slot bank[BANK_SLOTS];
+    static float cycle[1024], pick[WAVE_POINTS];
+    struct wave_set ws = { (uint8_t)kind, WAVE_BUILTIN, 1, 0, 0 };
+
+    for (unsigned n = 0; n < WAVE_BUILTIN; n++) {
+        wave_builtin(n, cycle);
+        if (kind == WS_WAVE) {
+            for (unsigned i = 0; i < WAVE_POINTS; i++) {
+                pick[i] = cycle[wave_pick(i, 1024)];
+            }
+            wave_to_table(pick, table + n * WAVE_POINTS);
+        } else {
+            wave_to_bank(cycle, 1024, &bank[n]);
+        }
+    }
+    for (unsigned n = WAVE_BUILTIN; kind == WS_WAVE && n < WAVE_TABLES; n++) {
+        memcpy(table + n * WAVE_POINTS, table + (WAVE_BUILTIN - 1) * WAVE_POINTS, sizeof(int16_t) * WAVE_POINTS);
+    }
+    ws.wave = table;
+    ws.bank = bank;
+    return ws;
+}
+
+static void init_voice(void)
+{
+    static struct wave_set ws;
+
+    if ((vd->flags & VF_WAVES) && !ws.kind) {
+        ws = builtin(((const struct wave_voice *)vd->ops)->kind);
+    }
+    vd->ops->init(state);
+    if (vd->flags & VF_WAVES) {
+        voice_set_waves(vd, state, &ws);
+    }
+}
+
 static float run(const struct cas *c)
 {
     float peak;
 
-    vd->ops->init(state);
+    init_voice();
     setup(c->a, c->pa);
     vd->ops->trigger(state);
     peak = play(c->t1, 0.0f, 0);
@@ -217,18 +269,39 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < n; i++) {
         def[i] = (uint8_t)vd->params[i].def;
     }
-    vd->ops->init(state);
+    init_voice();
     setup(def, 0);
     vd->ops->trigger(state);
     float dpeak = play(RATE * 2, 0.0f, &rms);
     double orms = 0;
     post = vd->gain;
-    vd->ops->init(state);
+    init_voice();
     setup(def, 0);
     vd->ops->trigger(state);
     float opeak = play(RATE * 2, 0.0f, &orms);
-    double rule = 1.0 / dpeak;
-    rule = rule * rms > VOICE_RMS_CAP ? VOICE_RMS_CAP / rms : rule;
+    uint8_t nrm[8];
+    double nrms = 0;
+    int custom = 0;
+    memcpy(nrm, def, sizeof(nrm));
+    for (unsigned j = 0; j < sizeof(norm_set) / sizeof(norm_set[0]); j++) {
+        for (unsigned i = 0; i < n && !strcmp(vd->name, norm_set[j].voice); i++) {
+            if (!strcmp(vd->params[i].name, norm_set[j].param)) {
+                nrm[i] = norm_set[j].value;
+                custom = 1;
+            }
+        }
+    }
+    float npeak = dpeak;
+    nrms = rms;
+    if (custom) {
+        post = 0;
+        init_voice();
+        setup(nrm, 0);
+        vd->ops->trigger(state);
+        npeak = play(RATE * 2, 0.0f, &nrms);
+    }
+    double rule = 1.0 / npeak;
+    rule = rule * nrms > VOICE_RMS_CAP ? VOICE_RMS_CAP / nrms : rule;
 
     char s[512];
     qsort(peaks, k, sizeof(float), cmpf);

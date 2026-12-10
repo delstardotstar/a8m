@@ -1,35 +1,30 @@
 #pragma once
-// SWAVE-SAW, SWAVE-PULSE and SWAVE-ENS: the sound, modules any engine can hold
-// (docs/VOICES.md). Written from scratch in fixed point and fitted to the
-// Monomachine's own behaviour (reference/fit_swave.py). Each is played
-// chromatically: the pitch is the played key, TUNE moves it +-2 semitones.
+// SWAVE-SAW, SWAVE-PULSE and SWAVE-ENS: the sound, modules any engine can hold.
+// Written from scratch in fixed point to the Monomachine's
+// raw machines: band-limited steps (16 taps) summed into a block buffer, the
+// integrator and high-passes after them, the subs' sines added last.
+// Played chromatically: the pitch is the played key, TUNE moves it +-2 semitones.
 //
 //   SWAVE-SAW    UNIL  UNIW  UNIX  -     /  SUBX  SUB1  SUB2  TUNE
 //   SWAVE-PULSE  UNIL  UNIW  SUB1  SUB2  /  PW    PWAD  PWRS  TUNE
 //   SWAVE-ENS    PCH2  PCH3  PCH4  WAVE  /  PW    CHRL  CHRW  TUNE
 //
-// SuperWave is a stack of saws (or pulses) that start in phase on each note:
-// the main one, a pair detuned either side by UNIW at UNIL's level and, on
-// SAW, an inner pair at half the detune at UNIX x UNIL. SUB1 and SUB2 are
-// sines one and two octaves down, SUBX a saw an octave down. ENS plays the
-// main oscillator and up to three more at PCH2..4's intervals, each with a
-// chorus of two drifting copies.
+// Oscillators free-run: a trigger restarts nothing (PULSE's PWRS clears the
+// PW sweep). SAW stacks the main saw, a pair detuned either side by UNIW at
+// UNIL's level and an inner pair at half the detune at UNIX x UNIL; SUB1 and
+// SUB2 are sines one and two octaves down, SUBX alternates the main saw's step
+// heights. ENS plays the main oscillator and up to three more at PCH2..4's
+// intervals, with a delay-line chorus on the sum (ens_chorus.hpp).
 #include <opxy/audio.hpp>
 #include "md_dsp.hpp"
+#include "ens_chorus.hpp"
 
 namespace md {
 namespace swave {
 using md::multiply;
 
-// A saw from a phase: a rising ramp of +-2^24 (1/128 of full scale), so seven
-// of them and the subs stay inside the filters' eighth of full scale.
-inline i32 saw(u32 phase) { return static_cast<i32>(phase >> 7) - 0x01000000; }
-// A pulse high for the first `width` of the cycle, zero mean, the saw's 2^25 peak to peak.
-inline i32 pulse(u32 phase, u32 width) {
-    return phase < width ? static_cast<i32>((0u - width) >> 7) : -static_cast<i32>(width >> 7);
-}
-// level (Q28, 0..8) times x.
-inline i32 times(i32 x, i32 level_q28) { return multiply(x, level_q28) * 8; }
+// A step's unit height: the saws' drop per cycle, the pulses' height.
+const i32 unit = 1 << 25;
 
 // TUNE: +-2 semitones about 64, continuous (the Monomachine's 127 is +1.97).
 const i32 tune_centre = 1082196480;   // 64/127 in Q31
@@ -40,148 +35,265 @@ const i32 width_most = 2933;
 // The base pitch of a block: the played key moved by TUNE.
 inline u32 base(opxy::Pitch pitch, const i32* slots, int slot) { return md::transpose(pitch[0], tune(slots[slot])); }
 
-// A one-pole high-pass at `ratio` x the fundamental, the coefficient 2 pi f / fs
-// as a Q31: SuperWave's saws are thin at the fundamental (about 5 dB under a
-// pure saw against their 2nd to 4th harmonics, at every key).
-inline i32 tracking(u32 increment, i32 ratio_q28) {
-    // 2 pi f / fs = pi * increment / 2^31, so in Q31 it is pi * increment.
-    const u32 c = md::scale(increment, ratio_q28);   // increment x ratio
-    const u32 limited = c > 0x28000000u ? 0x28000000u : c;
-    return static_cast<i32>(limited) * 3 + multiply(static_cast<i32>(limited), 0x121fb544);   // x pi
+// A control as the Monomachine reads it: 0..127, and v / 128 in Q31.
+inline u32 step127(i32 slot) { return static_cast<u32>(md::positive(slot)) >> 24; }
+inline i32 of128(i32 slot) { return static_cast<i32>(step127(slot) << 24); }
+
+const unsigned taps = 16, phase_bits = 9, phases = 1u << phase_bits, block = opxy::block_frames;
+
+// The band-limited step's kernel (the impulse the integrator turns into a
+// level change): a Kaiser-windowed sinc, 16 taps at 512 sub-sample positions
+// (each row at its cell's centre), every row summing to exactly 1.
+namespace kernel_ {
+const double pi = 3.14159265358979323846, cutoff = 0.4125, beta = 5.0;   // cutoff: cycles per sample at -6 dB
+inline double root(double x) {
+    if (x <= 0) return 0;
+    double r = x > 1 ? x : 1;
+    for (int i = 0; i < 24; ++i) r = 0.5 * (r + x / r);
+    return r;
 }
+inline double sinc(double x) {   // sin(pi x) / (pi x), by its series about the nearest integer
+    if (x > -1e-9 && x < 1e-9) return 1.0;
+    double y = x - 2.0 * static_cast<double>(static_cast<long>((x + 1.0 + 2048.0) / 2.0) - 1024);
+    if (y > 0.5) y = 1.0 - y;
+    if (y < -0.5) y = -1.0 - y;
+    const double t = pi * y, t2 = t * t;
+    double term = t, sum = t;
+    for (int k = 1; k < 12; ++k) { term *= -t2 / ((2 * k) * (2 * k + 1)); sum += term; }
+    return sum / (pi * x);
+}
+inline double bessel0(double x) {
+    double term = 1, sum = 1;
+    for (int k = 1; k < 26; ++k) { term *= (x * x / 4) / (k * k); sum += term; }
+    return sum;
+}
+}
+// The firmware builds it at boot (init_tables), hosts at first use.
+inline const i32 (*kernel())[taps] {
+    static i32 table[phases][taps];
+    static bool built = false;
+    if (built) return table;
+    const double norm = kernel_::bessel0(kernel_::beta);
+    for (unsigned j = 0; j < phases; ++j) {
+        double row[taps], total = 0;
+        for (unsigned m = 0; m < taps; ++m) {
+            const double t = static_cast<double>(m) - 8.0 + (j + 0.5) / phases, r = t / 8.0;
+            row[m] = kernel_::sinc(2.0 * kernel_::cutoff * t) * 2.0 * kernel_::cutoff
+                   * kernel_::bessel0(kernel_::beta * kernel_::root(1.0 - r * r)) / norm;
+            total += row[m];
+        }
+        long long sum = 0;
+        unsigned top = 0;
+        for (unsigned m = 0; m < taps; ++m) {
+            const double v = row[m] / total * 2147483648.0;
+            table[j][m] = static_cast<i32>(v < 0 ? v - 0.5 : v + 0.5);
+            sum += table[j][m];
+            if (table[j][m] > table[j][top]) top = m;
+        }
+        table[j][top] += static_cast<i32>(2147483648LL - sum);
+    }
+    built = true;
+    return table;
+}
+inline void init_tables() { kernel(); }
+
+// 2^50 / increment, for the step's position in its sample: (phase past the
+// step) x this >> (50 - phase_bits) is that position in 512ths. Below 2.7 Hz it saturates.
+inline u32 reciprocal(u32 increment) {
+    if (increment < 0x40000u) return 0xffffffffu;
+    return static_cast<u32>((1ull << 50) / increment);
+}
+// `past` is the phase gone by since the step, less than one increment (a step
+// found late, after a control moved, takes the earliest position).
+inline const i32* row(const i32 (*k)[taps], u32 past, u32 rec) {
+    const u32 j = static_cast<u32>((static_cast<unsigned long long>(past) * rec) >> (50 - phase_bits));
+    return k[j < phases ? j : phases - 1];
+}
+// A step of height h at sample `acc`, spread over the 16 taps.
+inline void put(i32* acc, i32 h, const i32* k) {
+    for (unsigned m = 0; m < taps; ++m) acc[m] += multiply(h, k[m]);
+}
+// The block's buffer: the previous block's tail, then zeros.
+inline void open(i32* acc, const i32* tail) {
+    for (unsigned i = 0; i < taps; ++i) acc[i] = tail[i];
+    for (unsigned i = taps; i < block + taps; ++i) acc[i] = 0;
+}
+inline void close(const i32* acc, i32* tail) {
+    for (unsigned i = 0; i < taps; ++i) tail[i] = acc[block + i];
+}
+
+// Octaves from middle C (Q16) of a phase increment.
+const i32 middle_c_octaves = 1612369;   // log2 of middle C's increment, Q16
+inline i32 octaves(u32 increment) {
+    if (!increment) return -16 * md::octave;
+    const unsigned e = 31 - static_cast<unsigned>(__builtin_clz(increment));
+    unsigned long long m = static_cast<unsigned long long>(increment) << (31 - e);
+    u32 fraction = 0;
+    for (unsigned b = 0; b < 16; ++b) {
+        m = (m * m) >> 31;
+        fraction <<= 1;
+        if (m >= (1ull << 32)) { fraction |= 1; m >>= 1; }
+    }
+    return static_cast<i32>((e << 16) | fraction) - middle_c_octaves;
+}
+// octs (Q16) times a slope (Q16).
+inline i32 slope(i32 octs, i32 per_octave) { return static_cast<i32>((static_cast<long long>(octs) * per_octave) >> 16); }
+
+// c = 1 - exp(-2 pi f / fs) for the corner at phase increment `corner`, Q31.
+inline i32 coefficient(u32 corner) {
+    const unsigned long long x31 = (static_cast<unsigned long long>(corner) * 3373259426ull) >> 30;   // 2 pi f / fs
+    if (x31 < 0x20000000ull) {
+        const i32 x = static_cast<i32>(x31), x2 = multiply(x, x), x3 = multiply(x2, x), x4 = multiply(x3, x);
+        return x - x2 / 2 + multiply(x3, 0x2aaaaaab) - multiply(x4, 0x0aaaaaab);
+    }
+    const u32 q16 = static_cast<u32>(x31 >> 15);
+    return md::one - md::exp_neg(static_cast<i32>(q16 > 0x7ffffu ? 0x7ffffu : q16));
+}
+// The one-pole high-pass y' = (1 - c) y + (1 - c / 2) (x - x_before): unity at Nyquist.
+inline i32 unity(i32 c) { return md::one - c / 2; }
+
+// The output: x at a Q31 level, then 2^3.
+inline i32 out(i32 x, i32 level) { return md::finish(md::gain(multiply(x, level), 3)); }
+
+// The integrator, and the second high-pass's input and state.
+struct Chain {
+    i32 integral, held, high;
+};
 }
 
 namespace swave_saw {
 struct State {
     u32 phase[5];      // main, outer pair, inner pair
     u32 sub[2];        // an octave and two octaves down
-    i32 dent;          // the high-pass's low state
-    md::Svf tone;      // the low-pass after it
-    u32 fresh;
+    u32 odd;           // which of SUBX's two step heights the main saw is on
+    i32 tail[swave::taps];
+    swave::Chain chain;
 };
 namespace {
 enum { UNIL, UNIW, UNIX, SPARE, SUBX, SUB1, SUB2, TUNE };
-// Levels as the Monomachine measures them, against the main saw (Q28): SUBX's
-// octave-down saw reaches 2.65 x the main saw's fundamental, concave
-// (1.37 x - 0.37 x^2); SUB1's sine 4.55 x and SUB2's 1.89 x, linear. SUBX runs
-// through the high-pass with the saws, which takes its fundamental 4.7 dB
-// further down than theirs, so its level here is that much higher.
-const i32 subx_most = 0x4b333333;   // 4.70 x in Q28
-const i32 sub1_most = 0x01547ae1;   // sines added after the high-pass: 1.33 x 2^24 peak
-const i32 sub2_most = 0x007a3d71;   // 0.478 x 2^24
-// The tone: a high-pass at 1.9 x the fundamental and a 2-pole low-pass near 3.4 kHz.
-const i32 dent_ratio = 0x1e666666;  // 1.9 in Q28
-const i32 low_pass = 485600;        // Q16 octaves above 20 Hz: 3.4 kHz
-const i32 low_damping = 0x5a82799a; // Butterworth
-const i32 out_level = 0x20800000;   // Q28: 2.03 x, then x 4: the engine's level (reference/fit_swave.py)
+const i32 subx_most = 270247395;            // 8.054 units: the alternating step's extra height at SUBX 128
+const i32 sub_most = 0x75c28f5c;            // the subs' peak, 0.919 drops, Q31
+// The leaky integrator's corner: 85.8 Hz at middle C, rising as f0^1.0466. The
+// second high-pass: 423.6 Hz at middle C, 2^1.4 per octave up to note 84, then
+// the measured corners' octaves above 423.6 Hz (notes 84, 90 .. 114).
+const u32 corner1 = 8356195u, corner2 = 41255060u;
+const i32 corner1_slope = 68592, corner2_slope = 91750;   // Q16
+const i32 corner2_node[6] = {182854, 226908, 269229, 306493, 335820, 349926};
+const i32 out_level = 0x18000000;           // Q31
 }
 
-inline void trigger(State& voice, Common&) { voice.fresh = 1; }
-inline void reset(State& voice, Common& shared, u32) {
-    for (unsigned i = 0; i < 5; ++i) voice.phase[i] = 0;
+inline void trigger(State&, Common&) {}
+inline void reset(State& voice, Common&, u32) {
+    for (unsigned i = 0; i < 5; ++i) voice.phase[i] = 0xffffffffu;   // a step on the first sample
     voice.sub[0] = voice.sub[1] = 0;
-    voice.dent = 0;
-    voice.tone.reset();
-    trigger(voice, shared);
-    voice.fresh = 0;
+    voice.odd = 0;
+    for (unsigned i = 0; i < swave::taps; ++i) voice.tail[i] = 0;
+    voice.chain.integral = voice.chain.held = voice.chain.high = 0;
 }
 
 namespace {
-// The block runs in passes over a buffer, each a short loop of its own with
-// its state in locals, so each stays in registers: the saws, then the high-pass,
-// the subs' sines, the low-pass and the output. A part whose level is 0 adds
-// nothing (multiply(x, 0) is 0), so its pass is skipped and its phase moves on
-// 64 steps at once.
-// out = the main saw + the outer pair at `level`.
-__attribute__((noinline)) void saws(i32* out, u32* phase, const u32* inc, i32 level) {
-    u32 p0 = phase[0], p1 = phase[1], p2 = phase[2];
-    const u32 i0 = inc[0], i1 = inc[1], i2 = inc[2];
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        out[i] = swave::saw(p0) + multiply(swave::saw(p1) + swave::saw(p2), level);
-        p0 += i0; p1 += i1; p2 += i2;
+inline u32 second_corner(i32 oct) {
+    i32 o = swave::slope(oct, corner2_slope);
+    const i32 note84 = 2 * md::octave;
+    if (oct >= note84) {
+        const i32 position = (oct - note84) * 2;   // the nodes are 6 notes, half an octave, apart
+        const unsigned k = static_cast<unsigned>(position >> 16);
+        o = k >= 5 ? corner2_node[5]
+                   : corner2_node[k] + multiply(corner2_node[k + 1] - corner2_node[k], (position & 0xffff) << 15);
     }
-    phase[0] = p0; phase[1] = p1; phase[2] = p2;
+    return md::transpose(corner2, o);
 }
-// out += a pair of saws at `level`.
-__attribute__((noinline)) void pair(i32* out, u32* phase, const u32* inc, i32 level) {
-    u32 p0 = phase[0], p1 = phase[1];
-    const u32 i0 = inc[0], i1 = inc[1];
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        out[i] += multiply(swave::saw(p0) + swave::saw(p1), level);
-        p0 += i0; p1 += i1;
+// A saw's downward steps over the block.
+__attribute__((noinline)) void steps(i32* acc, u32& ph, u32 inc, i32 h, const i32 (*k)[swave::taps]) {
+    const u32 rec = swave::reciprocal(inc);
+    u32 p = ph;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        const u32 n = p + inc;
+        if (n < p) swave::put(acc + i, -h, swave::row(k, n, rec));
+        p = n;
     }
-    phase[0] = p0; phase[1] = p1;
+    ph = p;
 }
-// out += SUBX's octave-down saw; the sub's phase moves on in the last pass.
-__attribute__((noinline)) void sub_saw(i32* out, u32 phase, u32 inc, i32 level) {
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        out[i] += swave::times(swave::saw(phase), level);
-        phase += inc;
+// The main saw's steps alternate between two heights.
+__attribute__((noinline)) void main_steps(i32* acc, State& voice, u32 inc, i32 even, i32 odd, const i32 (*k)[swave::taps]) {
+    const u32 rec = swave::reciprocal(inc);
+    u32 p = voice.phase[0], flip = voice.odd;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        const u32 n = p + inc;
+        if (n < p) {
+            swave::put(acc + i, -(flip ? odd : even), swave::row(k, n, rec));
+            flip ^= 1;
+        }
+        p = n;
     }
+    voice.phase[0] = p;
+    voice.odd = flip;
 }
-// The high-pass, then the subs' sines (SUB2's when Sub2).
-template <bool Sub2>
-__attribute__((noinline)) void dent_subs(i32* sum, State& voice, u32 main, i32 dent, i32 sub1, i32 sub2) {
+__attribute__((noinline)) void tone(opxy::Output output, const i32* acc, State& voice, i32 l1, i32 c2, i32 sub1, i32 sub2, u32 main) {
+    const i32 g2 = swave::unity(c2);
+    i32 integral = voice.chain.integral, held = voice.chain.held, high = voice.chain.high;
     u32 s0 = voice.sub[0], s1 = voice.sub[1];
     const u32 half = main >> 1, quarter = main >> 2;
-    i32 hp = voice.dent;
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        i32 stack = sum[i];
-        hp += multiply(stack - hp, dent);
-        stack -= hp;
-        stack += multiply(md::sine(s0), sub1);
-        if (Sub2) stack += multiply(md::sine(s1), sub2);
+    for (unsigned i = 0; i != swave::block; ++i) {
+        integral += acc[i] - multiply(integral, l1);
+        high += multiply(g2, integral - held) - multiply(c2, high);
+        held = integral;
+        const i32 v = high + multiply(md::sine(s0), sub1) + multiply(md::sine(s1), sub2);
         s0 += half;
         s1 += quarter;
-        sum[i] = stack;
+        output[i] = swave::out(v, out_level);
     }
+    voice.chain.integral = integral; voice.chain.held = held; voice.chain.high = high;
     voice.sub[0] = s0; voice.sub[1] = s1;
-    voice.dent = hp;
-}
-// The low-pass (md::Svf::run, on locals) and the output.
-__attribute__((noinline)) void tone(opxy::Output output, const i32* sum, md::Svf& svf, i32 cut) {
-    i32 low = svf.low, band = svf.band, high = svf.high;
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        low += multiply(cut, band) * 2;
-        high = sum[i] - low - multiply(low_damping, band) * 2;
-        band += multiply(cut, high) * 2;
-        // md::finish(md::gain(swave::times(low, out_level), 2)): the same clamp in one step.
-        i32 v = static_cast<i32>(static_cast<u32>(multiply(low, out_level)) << 3);
-        v = v > 0x10000000 ? 0x10000000 : v;
-        v = v < -0x10000000 ? -0x10000000 : v;
-        output[i] = static_cast<i32>(static_cast<u32>(v) << 2);
-    }
-    svf.low = low; svf.band = band; svf.high = high;
 }
 }
 
-inline void render(State& voice, Common&, opxy::Output output, const i32* p, opxy::Pitch pitch) {
-    if (voice.fresh) {
-        // Every oscillator starts in phase, as the Monomachine's do.
-        for (unsigned i = 0; i < 5; ++i) voice.phase[i] = 0;
-        voice.sub[0] = voice.sub[1] = 0;
-        voice.fresh = 0;
-    }
+namespace {
+inline u32 increments(const i32* p, opxy::Pitch pitch, u32* inc) {
     const u32 main = swave::base(pitch, p, TUNE);
     const i32 outer = multiply(md::positive(p[UNIW]), swave::width_most);
-    const u32 inc[5] = {main, md::transpose(main, outer), md::transpose(main, -outer),
-                        md::transpose(main, outer / 2), md::transpose(main, -(outer / 2))};
-    const i32 unil = md::positive(p[UNIL]);
-    const i32 unix = multiply(md::positive(p[UNIX]), unil);
-    const i32 x = md::positive(p[SUBX]);
-    const i32 subx = multiply(multiply(x, 0x57ae147b) - multiply(multiply(x, x), 0x178d4fdf), subx_most) * 2;  // 1.37 x - 0.37 x^2, halved
-    const i32 sub1 = multiply(md::positive(p[SUB1]), sub1_most);
-    const i32 sub2 = multiply(md::positive(p[SUB2]), sub2_most);
-    const i32 dent = swave::tracking(main, dent_ratio);
-    const i32 cut = md::cutoff(low_pass);
-    i32 sum[opxy::block_frames];
-    saws(sum, voice.phase, inc, unil);
-    if (unix) pair(sum, voice.phase + 3, inc + 3, unix);
-    else { voice.phase[3] += inc[3] << 6; voice.phase[4] += inc[4] << 6; }   // 64 steps (block_frames)
-    if (subx) sub_saw(sum, voice.sub[0], main >> 1, subx);
-    if (sub2) dent_subs<true>(sum, voice, main, dent, sub1, sub2);
-    else dent_subs<false>(sum, voice, main, dent, sub1, sub2);
-    tone(output, sum, voice.tone, cut);
+    inc[0] = main;
+    inc[1] = md::transpose(main, outer);
+    inc[2] = md::transpose(main, -outer);
+    inc[3] = md::transpose(main, outer / 2);
+    inc[4] = md::transpose(main, -(outer / 2));
+    return main;
+}
+}
+
+// Time passing while the voice is not rendered: the oscillators keep running.
+inline void idle(State& voice, const i32* p, opxy::Pitch pitch, unsigned frames) {
+    u32 inc[5];
+    const u32 main = increments(p, pitch, inc);
+    voice.odd ^= static_cast<u32>((static_cast<unsigned long long>(voice.phase[0]) + static_cast<unsigned long long>(inc[0]) * frames) >> 32) & 1;
+    for (unsigned o = 0; o < 5; ++o) voice.phase[o] += inc[o] * frames;
+    voice.sub[0] += (main >> 1) * frames;
+    voice.sub[1] += (main >> 2) * frames;
+}
+
+inline void render(State& voice, Common&, opxy::Output output, const i32* p, opxy::Pitch pitch) {
+    const i32 (*k)[swave::taps] = swave::kernel();
+    u32 inc[5];
+    const u32 main = increments(p, pitch, inc);
+    const i32 unil = swave::of128(p[UNIL]);
+    const i32 unix = multiply(swave::of128(p[UNIX]), unil);
+    const i32 odd_h = swave::unit, even_h = swave::unit + multiply(swave::of128(p[SUBX]), subx_most);
+    const i32 heights[4] = {multiply(unil, swave::unit), multiply(unil, swave::unit),
+                            multiply(unix, swave::unit), multiply(unix, swave::unit)};
+    const i32 sub1 = multiply(multiply(swave::of128(p[SUB1]), sub_most), swave::unit);
+    const i32 sub2 = multiply(multiply(swave::of128(p[SUB2]), sub_most), swave::unit);
+    const i32 oct = swave::octaves(main);
+    const i32 l1 = swave::coefficient(md::transpose(corner1, swave::slope(oct, corner1_slope)));
+    const i32 c2 = swave::coefficient(second_corner(oct));
+    i32 acc[swave::block + swave::taps];
+    swave::open(acc, voice.tail);
+    main_steps(acc, voice, main, even_h, odd_h, k);
+    for (unsigned o = 1; o < 5; ++o) {
+        if (heights[o - 1]) steps(acc, voice.phase[o], inc[o], heights[o - 1], k);
+        else voice.phase[o] += inc[o] * swave::block;
+    }
+    tone(output, acc, voice, l1, c2, sub1, sub2, main);
+    swave::close(acc, voice.tail);
 }
 }
 
@@ -189,86 +301,151 @@ namespace swave_pulse {
 struct State {
     u32 phase[3];      // main and the detuned pair
     u32 sub[2];
-    u32 offset;        // PWAD's sweep of the width, free-running unless PWRS
-    i32 dent;
-    md::Svf tone;
+    u32 high_now;      // bit k: pulse k is in its high part
+    i32 sweep;         // PWAD's sweep of PW / 128, Q31 of +-1 (wraps)
     u32 fresh;
+    u32 lag;           // idle frames not yet a whole block of sweep
+    i32 tail[swave::taps];
+    swave::Chain chain;
 };
 namespace {
 enum { UNIL, UNIW, SUB1, SUB2, PW, PWAD, PWRS, TUNE };
-// PW: the duty runs 1% .. 99% across the control, 0.98 / 128 a step, so 64 is
-// square and 0 and 127 sound alike, nearly silent. PWAD sweeps it on,
-// wrapping, at 0.0422 of a cycle per second per step (5.4 a second at 127);
-// PWRS restarts the sweep at each note. The pair is detuned half as far as SAW's.
-const u32 duty_low = 42949673u;            // 1% of 2^32
-const u32 duty_step = 32883343u;            // 0.98 / 128 of 2^32
-const u32 sweep_per_block = 263040u;        // 2^32 x 0.0422 / 44100 x 64, per step of PWAD
-const i32 sub1_most = 0x0657ae14;           // 6.34 x 2^24 peak: 6.05 x the square's fundamental after the dent
-const i32 sub2_most = 0x027d70a4;           // 2.49 x 2^24: 2.51 x
-// The tone, as SAW's but milder: a high-pass at 0.75 x the fundamental, a low-pass near 3.4 kHz.
-const i32 dent_ratio = 0x0c000000;          // 0.75 in Q28
-const i32 low_pass = 485600;
-const i32 low_damping = 0x5a82799a;
-const i32 out_level = 0x13ae147b;           // Q28: 1.23 x, then x 4 (reference/fit_swave.py)
+// The duty is 1% + 98% of w, w the triangle of PW / 128 + sweep (period 2).
+// PWAD adds PWAD / 65536 to the sweep per 16 frames; PWRS clears it at a note.
+// The pair is detuned half as far as SAW's.
+const u32 duty_low = 42949673u;             // 1% of 2^32
+const unsigned long long duty_span = 4209067950ull;   // 98% of 2^32
+const u32 sweep_per_block = 131072u;        // 4 x 2^31 / 65536, per step of PWAD
+const i32 sub_most = 1220844454;            // 4.548 / 8 in Q31: the subs' peak, 4.548 pulse heights
+// The high-pass: 0.388 of the fundamental.
+const i32 corner_ratio = 104152957;         // Q28
+const i32 out_level = 0x28000000;
+// A pulse that stops while high leaves its step in the integrator; the bound keeps that from wrapping.
+const i32 integral_limit = 1 << 30;
 }
 
 inline void trigger(State& voice, Common&) { voice.fresh = 1; }
-inline void reset(State& voice, Common& shared, u32 owner) {
-    voice.phase[0] = voice.phase[1] = voice.phase[2] = 0;
+inline void reset(State& voice, Common&, u32) {
+    voice.phase[0] = voice.phase[1] = voice.phase[2] = 0xffffffffu;
     voice.sub[0] = voice.sub[1] = 0;
-    voice.offset = owner * 0x9e3779b9u;   // free-running sweeps start apart
-    voice.dent = 0;
-    voice.tone.reset();
-    trigger(voice, shared);
+    voice.high_now = 0;
+    voice.sweep = 0;
     voice.fresh = 0;
+    voice.lag = 0;
+    for (unsigned i = 0; i < swave::taps; ++i) voice.tail[i] = 0;
+    voice.chain.integral = voice.chain.held = voice.chain.high = 0;
+}
+
+namespace {
+// Pulses: a step up at each wrap, down at the duty's edge.
+__attribute__((noinline)) void pulses(i32* acc, u32& ph, u32& high_now, unsigned bit, u32 inc, u32 edge, i32 h,
+                                      const i32 (*k)[swave::taps]) {
+    const u32 rec = swave::reciprocal(inc);
+    u32 p = ph, high = (high_now >> bit) & 1;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        const u32 n = p + inc;
+        if (n < p) {
+            if (high) swave::put(acc + i, -h, swave::row(k, n - edge, rec));
+            swave::put(acc + i, h, swave::row(k, n, rec));
+            high = 1;
+        }
+        if (high && n >= edge) {
+            swave::put(acc + i, -h, swave::row(k, n - edge, rec));
+            high = 0;
+        }
+        p = n;
+    }
+    ph = p;
+    high_now = (high_now & ~(1u << bit)) | (high << bit);
+}
+}
+
+namespace {
+inline u32 pulse_edge(const State& voice, const i32* p) {
+    const i32 x = static_cast<i32>((swave::step127(p[PW]) << 24) + static_cast<u32>(voice.sweep));
+    const i32 w = x < 0 ? (x == static_cast<i32>(0x80000000u) ? 0x7fffffff : -x) : x;
+    return duty_low + static_cast<u32>((static_cast<unsigned long long>(w) * duty_span) >> 31);
+}
+inline u32 increments(const i32* p, opxy::Pitch pitch, u32* inc) {
+    const u32 main = swave::base(pitch, p, TUNE);
+    const i32 pair = multiply(md::positive(p[UNIW]), swave::width_most) / 2;
+    inc[0] = main;
+    inc[1] = md::transpose(main, pair);
+    inc[2] = md::transpose(main, -pair);
+    return main;
+}
+}
+
+inline void idle(State& voice, const i32* p, opxy::Pitch pitch, unsigned frames) {
+    u32 inc[3];
+    const u32 main = increments(p, pitch, inc);
+    for (unsigned o = 0; o < 3; ++o) voice.phase[o] += inc[o] * frames;
+    voice.sub[0] += (main >> 1) * frames;
+    voice.sub[1] += (main >> 2) * frames;
+    voice.lag += frames;
+    const u32 blocks = voice.lag / swave::block;
+    voice.lag %= swave::block;
+    voice.sweep = static_cast<i32>(static_cast<u32>(voice.sweep) + blocks * swave::step127(p[PWAD]) * sweep_per_block);
+    const u32 e = pulse_edge(voice, p);
+    voice.high_now = 0;
+    if (swave::of128(p[UNIL]))
+        for (unsigned o = 0; o < 3; ++o) voice.high_now |= static_cast<u32>(voice.phase[o] < e) << o;
 }
 
 inline void render(State& voice, Common&, opxy::Output output, const i32* p, opxy::Pitch pitch) {
     if (voice.fresh) {
-        voice.phase[0] = voice.phase[1] = voice.phase[2] = 0;
-        voice.sub[0] = voice.sub[1] = 0;
-        if (p[PWRS] >= 0x40000000) voice.offset = 0;
         voice.fresh = 0;
+        if (p[PWRS] >= 0x40000000) voice.sweep = 0;
     }
-    const u32 main = swave::base(pitch, p, TUNE);
-    const i32 pair = multiply(md::positive(p[UNIW]), swave::width_most) / 2;
-    const u32 inc[3] = {main, md::transpose(main, pair), md::transpose(main, -pair)};
-    const i32 unil = md::positive(p[UNIL]);
-    const u32 width = duty_low + (static_cast<u32>(md::positive(p[PW])) >> 24) * duty_step + voice.offset;
-    voice.offset += (static_cast<u32>(md::positive(p[PWAD])) >> 24) * sweep_per_block;
-    const i32 sub1 = multiply(md::positive(p[SUB1]), sub1_most);
-    const i32 sub2 = multiply(md::positive(p[SUB2]), sub2_most);
-    const i32 dent = swave::tracking(main, dent_ratio);
-    const i32 cut = md::cutoff(low_pass);
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        i32 stack = swave::pulse(voice.phase[0], width)
-                  + multiply(swave::pulse(voice.phase[1], width) + swave::pulse(voice.phase[2], width), unil);
-        for (unsigned k = 0; k < 3; ++k) voice.phase[k] += inc[k];
-        voice.dent += multiply(stack - voice.dent, dent);
-        stack -= voice.dent;
-        stack += multiply(md::sine(voice.sub[0]), sub1) + multiply(md::sine(voice.sub[1]), sub2);
-        voice.sub[0] += main >> 1;
-        voice.sub[1] += main >> 2;
-        voice.tone.run(stack, cut, low_damping);
-        output[i] = md::finish(md::gain(swave::times(voice.tone.low, out_level), 2));
+    const i32 (*k)[swave::taps] = swave::kernel();
+    u32 inc[3];
+    const u32 main = increments(p, pitch, inc);
+    const i32 unil = multiply(swave::of128(p[UNIL]), swave::unit);
+    const i32 height[3] = {swave::unit, unil, unil};
+    const u32 edge = pulse_edge(voice, p);
+    voice.sweep = static_cast<i32>(static_cast<u32>(voice.sweep) + swave::step127(p[PWAD]) * sweep_per_block);
+    const i32 sub1 = multiply(multiply(swave::of128(p[SUB1]), sub_most), swave::unit) * 8;
+    const i32 sub2 = multiply(multiply(swave::of128(p[SUB2]), sub_most), swave::unit) * 8;
+    const i32 c = swave::coefficient(md::scale(main, corner_ratio)), g = swave::unity(c);
+    i32 acc[swave::block + swave::taps];
+    swave::open(acc, voice.tail);
+    for (unsigned o = 0; o < 3; ++o) {
+        if (height[o]) pulses(acc, voice.phase[o], voice.high_now, o, inc[o], edge, height[o], k);
+        else { voice.phase[o] += inc[o] * swave::block; voice.high_now &= ~(1u << o); }
     }
+    i32 level = voice.chain.integral, held = voice.chain.held, high = voice.chain.high;
+    u32 s0 = voice.sub[0], s1 = voice.sub[1];
+    const u32 half = main >> 1, quarter = main >> 2;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        level += acc[i] - (level >> 16);
+        level = level > integral_limit ? integral_limit : level < -integral_limit ? -integral_limit : level;
+        high += multiply(g, level - held) - multiply(c, high);
+        held = level;
+        const i32 v = high + multiply(md::sine(s0), sub1) + multiply(md::sine(s1), sub2);
+        s0 += half;
+        s1 += quarter;
+        output[i] = swave::out(v, out_level);
+    }
+    voice.chain.integral = level; voice.chain.held = held; voice.chain.high = high;
+    voice.sub[0] = s0; voice.sub[1] = s1;
+    swave::close(acc, voice.tail);
 }
 }
 
 namespace swave_ens {
-// Each of the four voices: the dry oscillator and the chorus's two copies.
+// Each of the four voices is one oscillator, summed and then chorused.
 struct State {
-    u32 phase[4][3];
-    u32 half;          // bit 3v+k: which half of the octave-down cycle each oscillator is in
-    u32 drift;         // the chorus's slow sweep
-    i32 dent;          // the high-pass's low state
-    u32 fresh;
+    u32 phase[4];      // each at half its voice's pitch
+    u32 armed;         // bit v: the second step of the cycle is still to come
+    i32 tail[swave::taps];
+    swave::Chain chain;
+    chorus::Line chorus;
 };
 namespace {
 enum { PCH2, PCH3, PCH4, WAVE, PW, CHRL, CHRW, TUNE };
 // PCH2..4: 33 steps of an interval from the main oscillator, sorted, about 4
 // values each: -12 .. +12 semitones with the just 6:5, 5:4, 4:3 and 3:2 either
-// way beside the tempered ones, and off at 61..63 (reference/fit_swave.py).
+// way beside the tempered ones, and off at 61..63.
 const unsigned char step_of[128] = {
     0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8,
     8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16,
@@ -280,98 +457,113 @@ const i32 interval[33] = {   // Q16 octaves
     -65536, -60075, -54613, -49152, -43691, -38336, -38229, -32768, -27307, -27200, -21845, -21098, -17238, -16384, -10923, -5461,
     0, 5461, 10923, 16384, 17238, 21098, 21845, 27200, 27307, 32768, 38229, 38336, 43691, 49152, 54613, 60075, 65536,
 };
-// WAVE crossfades the saw into a pulse an octave down, as loud at PW 64 as the
-// saw: its duty is PW / 128 of that longer cycle, folded about 64, so 64 is a
-// square an octave down, 32 a quarter-duty pulse whose strongest line is the
-// played note's, and 0 nearly silent (1%, as PULSE's).
-const i32 pulse_level = 0x55a1cac1;   // 0.67
+// Each voice is one oscillator at half its pitch with two steps per cycle: B
+// at the start (height b), A at the duty's fraction (height a), both of them
+// the saw's direction at WAVE 0 and opposed at 127 (a pulse an octave down).
+// PW sets the duty, 1% + 98% of PW / 128, so it shapes the saw too.
 const u32 duty_low = 42949673u, duty_step = 32883343u;   // 1%, and 0.98 / 128 a step
-// A high-pass at half the main oscillator's pitch: the original's thin fundamentals.
-const i32 dent_ratio = 0x08000000;    // 0.5 in Q28
-// CHRL fades the dry voices into two copies each at 0.61, detuned 6 .. 16
-// cents either way by CHRW, drifting +-3 cents over two seconds.
-const i32 wet_level = 0x4e147ae1;     // 0.61
-const i32 chorus_low = 328, chorus_span = 546, drift_depth = 164;   // Q16 octaves
-const u32 drift_per_block = 3115964u;  // 2^32 x 0.5 Hz x 64 / 44100
-const i32 out_level = 0x3628f5c3;      // Q28: 3.385 x, then x 4 (reference/fit_swave.py)
+const i32 a_slope = 10145518, b_slope = 57491493;        // 0.30236 and 1.71338 units
+// The leaky integrator's corner: 82.9 Hz at middle C, rising as f0^1.0466;
+// then a fixed high-pass at 5.66 Hz.
+const u32 corner1 = 8073759u;
+const i32 corner1_slope = 68592;
+const i32 corner2 = 1731061;                  // Q31
+const i32 out_level = 0x1c000000;
 }
 
-inline void trigger(State& voice, Common&) { voice.fresh = 1; }
-inline void reset(State& voice, Common& shared, u32 owner) {
-    for (unsigned v = 0; v < 4; ++v)
-        for (unsigned k = 0; k < 3; ++k) voice.phase[v][k] = 0;
-    voice.half = 0;
-    voice.drift = owner * 0x9e3779b9u;
-    voice.dent = 0;
-    trigger(voice, shared);
-    voice.fresh = 0;
+inline void trigger(State& voice, Common&) { chorus::trigger(voice.chorus); }
+inline void reset(State& voice, Common&, u32) {
+    for (unsigned v = 0; v < 4; ++v) voice.phase[v] = 0xffffffffu;
+    voice.armed = 0;
+    chorus::reset(voice.chorus);
+    for (unsigned i = 0; i < swave::taps; ++i) voice.tail[i] = 0;
+    voice.chain.integral = voice.chain.held = voice.chain.high = 0;
+}
+
+namespace {
+__attribute__((noinline)) void two_steps(i32* acc, u32& ph, u32& armed, unsigned bit, u32 inc, u32 edge, i32 a, i32 b,
+                                         const i32 (*k)[swave::taps]) {
+    const u32 rec = swave::reciprocal(inc);
+    u32 p = ph, wait = (armed >> bit) & 1;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        const u32 n = p + inc;
+        if (n < p) {
+            if (wait) swave::put(acc + i, -a, swave::row(k, n - edge, rec));
+            swave::put(acc + i, -b, swave::row(k, n, rec));
+            wait = 1;
+        }
+        if (wait && n >= edge) {
+            swave::put(acc + i, -a, swave::row(k, n - edge, rec));
+            wait = 0;
+        }
+        p = n;
+    }
+    ph = p;
+    armed = (armed & ~(1u << bit)) | (wait << bit);
+}
+}
+
+namespace {
+// Every voice's increment (one that is off at the main pitch, so its phase
+// keeps moving); on[v] says whether voice v plays.
+inline void increments(const i32* p, opxy::Pitch pitch, u32 inc[4], bool* on) {
+    const u32 main = swave::base(pitch, p, TUNE);
+    for (unsigned v = 0; v < 4; ++v) {
+        u32 at = main;
+        on[v] = true;
+        if (v) {
+            const unsigned s = step_of[swave::step127(p[PCH2 + v - 1])];
+            if (s == off_step) on[v] = false;
+            else at = md::transpose(main, interval[s]);
+        }
+        inc[v] = at >> 1;
+    }
+}
+}
+
+inline void idle(State& voice, const i32* p, opxy::Pitch pitch, unsigned frames) {
+    u32 inc[4];
+    bool on[4];
+    increments(p, pitch, inc, on);
+    for (unsigned v = 0; v < 4; ++v) voice.phase[v] += inc[v] * frames;
+    const u32 edge = duty_low + swave::step127(p[PW]) * duty_step;
+    voice.armed = 0;
+    for (unsigned v = 0; v < 4; ++v) voice.armed |= static_cast<u32>(voice.phase[v] < edge) << v;
+    chorus::idle(voice.chorus, frames, p[CHRL], p[CHRW]);
 }
 
 inline void render(State& voice, Common&, opxy::Output output, const i32* p, opxy::Pitch pitch) {
-    if (voice.fresh) {
-        for (unsigned v = 0; v < 4; ++v)
-            for (unsigned k = 0; k < 3; ++k) voice.phase[v][k] = 0;
-        voice.half = 0;
-        voice.fresh = 0;
-    }
+    const i32 (*k)[swave::taps] = swave::kernel();
+    u32 inc[4];
+    bool on[4];
     const u32 main = swave::base(pitch, p, TUNE);
-    // The chorus's detune now: a triangle of the drift.
-    const u32 tri = voice.drift < 0x80000000u ? voice.drift : 0u - voice.drift;   // 0 .. 2^31
-    voice.drift += drift_per_block;
-    const i32 spread = chorus_low + multiply(md::positive(p[CHRW]), chorus_span)
-                     + multiply(static_cast<i32>(tri) - 0x40000000, drift_depth * 2);
-    u32 inc[4][3];
-    unsigned voices = 0;
+    increments(p, pitch, inc, on);
+    const u32 edge = duty_low + swave::step127(p[PW]) * duty_step;
+    const i32 wave = swave::of128(p[WAVE]);
+    const i32 a_h = swave::unit - multiply(wave, a_slope), b_h = swave::unit - multiply(wave, b_slope);
+    const i32 oct = swave::octaves(main);
+    const i32 l1 = swave::coefficient(md::transpose(corner1, swave::slope(oct, corner1_slope)));
+    const i32 g2 = swave::unity(corner2);
+    i32 acc[swave::block + swave::taps];
+    swave::open(acc, voice.tail);
     for (unsigned v = 0; v < 4; ++v) {
-        u32 at = main;
-        if (v) {
-            const unsigned s = step_of[static_cast<u32>(md::positive(p[PCH2 + v - 1])) >> 24];
-            if (s == off_step) continue;
-            at = md::transpose(main, interval[s]);
-        }
-        inc[voices][0] = at;
-        inc[voices][1] = md::transpose(at, spread);
-        inc[voices][2] = md::transpose(at, -spread);
-        ++voices;
-    }
-    // The pulse's duty, of the octave-down cycle.
-    u32 pw = static_cast<u32>(md::positive(p[PW])) >> 24;
-    if (pw > 64) pw = 128 - pw;
-    const u32 width = duty_low + pw * duty_step;
-    const i32 dent = swave::tracking(main, dent_ratio);
-    const i32 w = md::positive(p[WAVE]);
-    const i32 saw_part = md::one - w, pulse_part = multiply(w, pulse_level);
-    const i32 chorus = md::positive(p[CHRL]);
-    const i32 dry = md::one - chorus, wet = multiply(chorus, wet_level);
-    // Each copy's saw and pulse weights; a silent copy is skipped.
-    const i32 saw_of[3] = {multiply(saw_part, dry), multiply(saw_part, wet), multiply(saw_part, wet)};
-    const i32 pulse_of[3] = {multiply(pulse_part, dry), multiply(pulse_part, wet), multiply(pulse_part, wet)};
-    const unsigned first = dry ? 0 : 1, last = wet ? 3 : 1;
-    i32 sum[opxy::block_frames];
-    for (unsigned i = 0; i != opxy::block_frames; ++i) sum[i] = 0;
-    for (unsigned v = 0; v < voices; ++v) {
-        for (unsigned k = first; k < last; ++k) {
-            const u32 bit = 1u << (v * 3 + k);
-            u32 ph = voice.phase[v][k], slow_half = (voice.half & bit) ? 0x80000000u : 0u;
-            const u32 step = inc[v][k];
-            // The pulse is one of two levels the whole block: weigh them once.
-            const i32 a = saw_of[k];
-            const i32 high = multiply(static_cast<i32>((0u - width) >> 7), pulse_of[k]), low = multiply(-static_cast<i32>(width >> 7), pulse_of[k]);
-            for (unsigned i = 0; i != opxy::block_frames; ++i) {
-                const u32 slow = (ph >> 1) + slow_half;   // the octave-down phase
-                sum[i] += multiply(swave::saw(ph), a) + (slow < width ? high : low);
-                const u32 next = ph + step;
-                if (next < ph) slow_half ^= 0x80000000u;
-                ph = next;
-            }
-            voice.phase[v][k] = ph;
-            voice.half = slow_half ? voice.half | bit : voice.half & ~bit;
+        if (on[v])
+            two_steps(acc, voice.phase[v], voice.armed, v, inc[v], edge, a_h, b_h, k);
+        else {
+            voice.phase[v] += inc[v] * swave::block;
+            voice.armed &= ~(1u << v);
         }
     }
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        voice.dent += multiply(sum[i] - voice.dent, dent);
-        output[i] = md::finish(md::gain(swave::times(sum[i] - voice.dent, out_level), 2));
+    i32 integral = voice.chain.integral, held = voice.chain.held, high = voice.chain.high;
+    for (unsigned i = 0; i != swave::block; ++i) {
+        integral += acc[i] - multiply(integral, l1);
+        high += multiply(g2, integral - held) - multiply(corner2, high);
+        held = integral;
+        output[i] = swave::out(high, out_level);
     }
+    voice.chain.integral = integral; voice.chain.held = held; voice.chain.high = high;
+    swave::close(acc, voice.tail);
+    chorus::process(voice.chorus, output, swave::block, p[CHRL], p[CHRW]);
 }
 }
 }

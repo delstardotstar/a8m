@@ -12,7 +12,7 @@
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_ml_defaults[MDKIT_MAX_CONTROLS] = {
-    0, 64, 127, 0, 64, 64, 64, 64
+    64, 64, 127, 0, 0, 0, 0, 0
 };
 
 
@@ -1115,7 +1115,8 @@ static void ml_render(void *state, float *out, unsigned frames) {
         s->phase_hi = 0x143f50;
         s->attack = s->ring_a = s->amplitude = 0x7fffac;
       }
-      ml_block(s);
+      if (s->events.triggered)
+        ml_block(s);
       s->pos = 0;
     }
     unsigned n = 32 - s->pos;
@@ -1128,7 +1129,35 @@ static void ml_render(void *state, float *out, unsigned frames) {
   }
 }
 static const char *const names[] = {"PTCH", "DEC", "HARD", "TENS"};
+static void pi_latch(void *state)
+{
+  mdkit_pi_ml *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  ml_controls(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  ml_target(state, i, v);
+  if (!((mdkit_pi_ml *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_ml *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    ml_controls(s);
+}
 const mdkit_voice mdkit_voice_pi_ml = {
-    "PI-ML", 67,        4,          names,    sizeof(mdkit_pi_ml),
-    ml_init, ml_target, ml_trigger, ml_render, mdkit_pi_ml_defaults
+    "PI-ML", 67, 4, names, sizeof(mdkit_pi_ml), ml_init, pi_set, ml_trigger, ml_render, mdkit_pi_ml_defaults, pi_idle, pi_latch
 };

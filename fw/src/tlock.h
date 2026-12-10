@@ -24,12 +24,13 @@ struct tlock_ch {
 void tlock_poll(void);
 /* Audio IRQ: the clocks over the block's frames, before any channel; in: the Sample input. */
 void tlock_block(unsigned frames, const int32_t (*in)[2]);
-/* Audio IRQ: channel ch's lock for this block when it applies to the voice
- * (playing zone, its start/end/loop in Q32 frames, forward), else 0 (the
- * lock let go). step: the block's first step. */
-int tlock_begin(int ch, int zone, int64_t start, int64_t end, int64_t lstart, int64_t lend, int looping,
+/* Audio IRQ: a sample voice's lock (li: the channel for its shared voice,
+ * CHANNELS + ch * ZONES + z for zone z's instance) for this block when it
+ * applies to the voice (playing zone, its start/end/loop in Q32 frames,
+ * forward), else 0 (the lock let go). step: the block's first step. */
+int tlock_begin(int li, int zone, int64_t start, int64_t end, int64_t lstart, int64_t lend, int looping,
                 int32_t step, struct tlock_ch *out);
-void tlock_idle(int ch);
+void tlock_idle(int li);
 /* Its table has ch on with a Stereo/Right partner (render order). */
 int tlock_pair(int ch);
 

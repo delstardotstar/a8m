@@ -200,7 +200,7 @@ int zones_count(const struct sampler_cfg *s)
 {
     int n = 0;
 
-    while (n < ZONES && s->zone[n].smp) {
+    while (n < ZONES && ZONE_LIVE(&s->zone[n])) {
         n++;
     }
     return n;
@@ -213,6 +213,74 @@ static void zones_close(struct sampler_cfg *s)
     if (n) {
         s->zone[n - 1].minv = -500;
     }
+}
+
+void zones_spread(struct sampler_cfg *s)
+{
+    int n = zones_count(s), hi = 500, span = s->range == ZR_0_5 ? 500 : 1000;
+
+    if (s->range == ZR_SPLIT) {
+        return;
+    }
+    for (int k = 0; k < n - 1; k++) {
+        s->zone[k].minv = (int16_t)(hi - ((k + 1) * span * 2 + n) / (2 * n));
+    }
+    zones_close(s);
+}
+
+static uint32_t zones_sig(const struct sampler_cfg *s)
+{
+    int n = zones_count(s);
+    uint32_t h = 2166136261u ^ (uint32_t)n;
+
+    for (int k = 0; k < n; k++) {
+        const struct zone_cfg *z = &s->zone[k];
+
+        h = (h ^ (uint16_t)z->minv) * 16777619u;
+        h = (h ^ z->smp) * 16777619u;
+        h = (h ^ z->machine) * 16777619u;
+        h = (h ^ z->side) * 16777619u;
+    }
+    return h;
+}
+
+void zones_set_range(struct sampler_cfg *s, int range, struct zones_stash *k)
+{
+    int n = zones_count(s), old = s->range;
+
+    if (range == old) {
+        return;
+    }
+    if (range == ZR_SPLIT) {
+        if (k->have && k->n == n && k->sig == zones_sig(s)) {
+            for (int z = 0; z < n; z++) {
+                s->zone[z].minv = k->minv[z];
+            }
+        } else {
+            int top = 500;
+
+            for (int z = 0; z < n - 1; z++) {
+                s->zone[z].minv = (int16_t)((top - 500) / 2);
+                top = s->zone[z].minv;
+            }
+            zones_close(s);
+        }
+        k->have = 0;
+        s->range = ZR_SPLIT;
+        return;
+    }
+    if (old == ZR_SPLIT) {
+        k->n = (uint8_t)n;
+        for (int z = 0; z < n; z++) {
+            k->minv[z] = s->zone[z].minv;
+        }
+        k->have = 1;
+    } else if (k->have && (k->n != n || k->sig != zones_sig(s))) {
+        k->have = 0;
+    }
+    s->range = (uint8_t)range;
+    zones_spread(s);
+    k->sig = zones_sig(s);
 }
 
 int zones_append(struct sampler_cfg *s, const struct zone_cfg *z)
@@ -228,6 +296,7 @@ int zones_append(struct sampler_cfg *s, const struct zone_cfg *z)
     }
     s->zone[n] = *z;
     s->zone[n].minv = -500;
+    zones_spread(s);
     return n;
 }
 
@@ -241,6 +310,7 @@ void zones_delete(struct sampler_cfg *s, int z)
     }
     zone_defaults(&s->zone[ZONES - 1]);
     zones_close(s);
+    zones_spread(s);
 }
 
 void zones_insert(struct sampler_cfg *s, int z)
@@ -257,6 +327,7 @@ void zones_insert(struct sampler_cfg *s, int z)
     }
     s->zone[z].minv = (int16_t)((above + own) / 2);
     zones_close(s);
+    zones_spread(s);
 }
 
 void zones_flip(struct sampler_cfg *s, int z, int n)
@@ -281,19 +352,116 @@ void zone_follow(struct zone_cfg *r, const struct zone_cfg *m, int stereo)
     r->side = (uint8_t)(stereo && !m->side);
 }
 
-int zones_sr_follow(const struct sampler_cfg *m, struct sampler_cfg *r, int z, int old, int n, int stereo)
+int zone_mirrors(const struct zone_cfg *r, const struct zone_cfg *m, int stereo)
 {
-    int rn = zones_count(r);
     struct zone_cfg f;
 
-    if (z >= zones_count(m) || !(stereo ? z <= rn : z < n ? z < rn && r->zone[z].smp == old : rn == n)) {
+    zone_follow(&f, m, stereo);
+    if (r->machine != f.machine || r->smp != f.smp || r->side != f.side || r->beats != f.beats ||
+        memcmp(r->ctrl, f.ctrl, sizeof(f.ctrl))) {
         return 0;
     }
-    zone_follow(&f, &m->zone[z], stereo);
+    for (int i = 0; i < CONTROLS; i++) {
+        if (r->mod[i].src != f.mod[i].src || r->mod[i].amt != f.mod[i].amt) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void zones_fill(const struct sampler_cfg *m, struct sampler_cfg *r, int upto, unsigned stereo)
+{
+    int mn = zones_count(m);
+
+    for (int k = zones_count(r); k < upto && k < mn && k < ZONES; k++) {
+        zone_follow(&r->zone[k], &m->zone[k], (int)(stereo >> k & 1));
+    }
+}
+
+void zones_minv_sync(const struct sampler_cfg *m, struct sampler_cfg *r)
+{
+    int n = zones_count(m), rn = zones_count(r);
+
+    for (int k = 0; k < n && k < rn; k++) {
+        if (!(k == n - 1 && rn > n)) {
+            r->zone[k].minv = m->zone[k].minv;
+        }
+    }
+}
+
+int zones_bound_own(const struct sampler_cfg *m, const struct sampler_cfg *r, int z)
+{
+    int n = zones_count(m);
+
+    return z >= 0 && z < n - 1 && zones_count(r) >= n && r->zone[z].minv != m->zone[z].minv;
+}
+
+const struct zone_cfg *zones_bounds(const struct sampler_cfg *m, const struct sampler_cfg *r)
+{
+    int n = zones_count(m);
+
+    if (zones_count(r) > n) {
+        return r->zone;
+    }
+    for (int z = 0; z < n - 1; z++) {
+        if (zones_bound_own(m, r, z)) {
+            return r->zone;
+        }
+    }
+    return m->zone;
+}
+
+void zones_minv_fill(const struct sampler_cfg *m, struct sampler_cfg *r, int from)
+{
+    int n = zones_count(m), rn = zones_count(r);
+
+    for (int k = from < 0 ? 0 : from; k < n && k < rn; k++) {
+        if (!(k == n - 1 && rn > n)) {
+            r->zone[k].minv = m->zone[k].minv;
+        }
+    }
+}
+
+int zones_sr_follow(const struct sampler_cfg *m, struct sampler_cfg *r, int z, int mir, int n, unsigned stereo)
+{
+    int rn = zones_count(r), st = (int)(stereo >> z & 1);
+    struct zone_cfg f;
+
+    if (z >= zones_count(m)) {
+        return 0;
+    }
     if (z < rn) {
+        if (!st && !mir) {
+            return 0;
+        }
+    } else if (st) {
+        zones_fill(m, r, z, stereo);
+    } else if (z != n || rn != n) {
+        return 0;
+    }
+    zone_follow(&f, &m->zone[z], st);
+    if (z < zones_count(r)) {
         r->zone[z] = f;
     } else if (zones_append(r, &f) < 0) {
         return 0;
     }
+    zones_minv_sync(m, r);
     return 1;
+}
+
+void zones_unown(const struct sampler_cfg *m, struct sampler_cfg *r, int z, unsigned stereo)
+{
+    int rn = zones_count(r), n = zones_count(m);
+
+    if (z < 0 || z >= rn) {
+        return;
+    }
+    if (z < n) {
+        int keep = z == n - 1 && rn > n ? r->zone[z].minv : m->zone[z].minv;
+
+        zone_follow(&r->zone[z], &m->zone[z], (int)(stereo >> z & 1));
+        r->zone[z].minv = (int16_t)keep;
+    } else {
+        zones_delete(r, z);
+    }
 }

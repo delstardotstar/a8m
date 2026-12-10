@@ -158,24 +158,6 @@ static const uint32_t trx_bd_control_word_2[128]={
  0x00130au,0x001340u,0x001376u,0x0013acu,0x0013e2u,0x00141au,0x001452u,0x00148cu,
  0x0014c6u,0x001500u,0x00153au,0x001576u,0x0015b2u,0x0015eeu,0x00162cu,0x00166au,
 };
-static const uint32_t trx_bd_control_word_3[128]={
- 0x000003u,0x000003u,0x000003u,0x000003u,0x000003u,0x000003u,0x000003u,0x000003u,
- 0x000003u,0x000003u,0x000003u,0x000003u,0x000003u,0x000004u,0x000004u,0x000004u,
- 0x000005u,0x000005u,0x000005u,0x000006u,0x000006u,0x000007u,0x000008u,0x000008u,
- 0x000009u,0x00000au,0x00000bu,0x00000cu,0x00000du,0x00000eu,0x000010u,0x000011u,
- 0x000013u,0x000014u,0x000016u,0x000017u,0x000019u,0x00001bu,0x00001du,0x00001fu,
- 0x000022u,0x000024u,0x000027u,0x000029u,0x00002cu,0x00002fu,0x000032u,0x000035u,
- 0x000039u,0x00003cu,0x00003fu,0x000043u,0x000047u,0x00004bu,0x00004fu,0x000054u,
- 0x000058u,0x00005du,0x000062u,0x000067u,0x00006cu,0x000071u,0x000077u,0x00007du,
- 0x000083u,0x000089u,0x00008fu,0x000095u,0x00009cu,0x0000a3u,0x0000aau,0x0000b1u,
- 0x0000b9u,0x0000c0u,0x0000c8u,0x0000d0u,0x0000d9u,0x0000e1u,0x0000eau,0x0000f3u,
- 0x0000fdu,0x000106u,0x000110u,0x000119u,0x000124u,0x00012eu,0x000139u,0x000144u,
- 0x00014fu,0x00015bu,0x000166u,0x000172u,0x00017fu,0x00018bu,0x000198u,0x0001a5u,
- 0x0001b3u,0x0001c0u,0x0001ceu,0x0001dcu,0x0001ebu,0x0001f9u,0x000208u,0x000218u,
- 0x000228u,0x000238u,0x000248u,0x000258u,0x00026au,0x00027au,0x00028cu,0x00029eu,
- 0x0002b1u,0x0002c3u,0x0002d6u,0x0002e9u,0x0002fdu,0x000310u,0x000325u,0x000339u,
- 0x00034eu,0x000363u,0x000379u,0x00038fu,0x0003a5u,0x0003bcu,0x0003d3u,0x0003ebu,
-};
 static const uint32_t trx_bd_control_word_4[128]={
  0x5f29c2u,0x60775cu,0x61b9eau,0x62f199u,0x641e9au,0x654120u,0x66e1bfu,0x67eb0cu,
  0x68eaabu,0x69e0d9u,0x6acdd6u,0x6c20a2u,0x6cf7beu,0x6dc68au,0x6e8d46u,0x6f4c34u,
@@ -338,66 +320,14 @@ static const uint32_t trx_bd_control_word_12[128]={
  0x700000u,0x710000u,0x720000u,0x730000u,0x740000u,0x750000u,0x760000u,0x770000u,
  0x780000u,0x790000u,0x7a0000u,0x7b0000u,0x7c0000u,0x7d0000u,0x7e0000u,0x7f0000u,
 };
-static void trx_bd_trx_bd_packet(const float k[8],uint32_t p[13]){p[0]=trx_bd_control_word_0[(unsigned)k[1]];p[1]=trx_bd_control_word_1[(unsigned)k[4]];p[2]=trx_bd_control_word_2[(unsigned)k[0]];p[3]=trx_bd_control_word_3[(unsigned)k[2]];p[4]=trx_bd_control_word_4[(unsigned)k[3]];p[5]=trx_bd_control_word_5[(unsigned)k[7]];p[6]=trx_bd_control_word_6[(unsigned)k[7]];p[7]=trx_bd_control_word_7[(unsigned)k[7]];p[8]=trx_bd_control_word_8[(unsigned)k[7]];p[9]=trx_bd_control_word_9[(unsigned)k[7]];p[10]=trx_bd_control_word_10[(unsigned)k[5]];p[11]=trx_bd_control_word_11[(unsigned)k[5]];p[12]=trx_bd_control_word_12[(unsigned)k[6]];}
+static void trx_bd_trx_bd_packet(const float k[8],uint32_t p[13]){p[0]=trx_bd_control_word_0[(unsigned)(0.5f+k[1])];p[1]=trx_bd_control_word_1[(unsigned)(0.5f+k[4])];p[2]=trx_bd_control_word_2[(unsigned)(0.5f+k[0])];p[4]=trx_bd_control_word_4[(unsigned)(0.5f+k[3])];p[5]=trx_bd_control_word_5[(unsigned)(0.5f+k[7])];p[6]=trx_bd_control_word_6[(unsigned)(0.5f+k[7])];p[7]=trx_bd_control_word_7[(unsigned)(0.5f+k[7])];p[8]=trx_bd_control_word_8[(unsigned)(0.5f+k[7])];p[9]=trx_bd_control_word_9[(unsigned)(0.5f+k[7])];p[10]=trx_bd_control_word_10[(unsigned)(0.5f+k[5])];p[11]=trx_bd_control_word_11[(unsigned)(0.5f+k[5])];p[12]=trx_bd_control_word_12[(unsigned)(0.5f+k[6])];}
 
 
 
-#ifndef TRX_COMPACT_MODEL_MATH
-#define TRX_COMPACT_MODEL_MATH
-
-
-static inline long long trx_model_round(double x) {return (long long)(x+(x<0?-0.5:0.5));}
-static inline uint32_t trx_bd_trx_model_word(double v) {
-    if (v > 8388607.0) v = 8388607.0;
-    if (v < -8388608.0) v = -8388608.0;
-    return (uint32_t)(int32_t)trx_model_round(v) & 0xffffffu;
-}
-static inline double trx_bd_trx_model_cheb(const double *c,unsigned n,double x) {
-    double b1=0,b2=0;
-    for(unsigned k=n;k>1;--k) { double b=2*x*b1-b2+c[k-1]; b2=b1;b1=b; }
-    return x*b1-b2+c[0];
-}
-#endif
-static const double trx_bd_trx_bd_board_a_fit[84]={3475502.32001,3881689.93748,-347167.380822,-565496.129343,383543.856802,-27515.9457188,-163595.021913,7355274.61883,250266.807307,-334832.99695,-99308.0343962,-38740.3835181,6129.81559443,19220.7034202,5342045.23125,-1691171.27482,-16313.1794956,-1314.08621694,737.901661949,-653.44850753,298.141081529,1666778.94323,-1824915.19705,-9745.09665091,2190.9589407,105.210378721,5.6810757256,-289.943508708,-2109278.09629,-1759789.64228,27186.7929234,3293.41822787,-125.389803264,-197.839256926,-146.902848336,-5412349.396,-1371024.02253,64968.6657094,2639.64487246,-197.258921078,77.766167419,209.504543775,-7613126.74529,-714906.117011,90191.7488327,1317.94576752,23.4455391452,21.4274766358,-6.07044012732,-8282301.21166,80296.8445635,97418.7355129,-108.293927505,108.799850592,-21.0585051463,-73.6429562449,-7292373.12533,857512.492796,86064.6125898,-1805.78156867,-115.557810082,-88.108221222,-112.873231877,-4833465.10765,1477482.03131,62232.461309,-1908.12463595,-48.3202713703,-126.915340213,-47.2295564205,-2046873.00105,906181.574747,-158150.863737,35951.3888891,-3894.4347669,-1950.33445792,1802.68637158,-722037.254554,508918.334268,26158.0510431,32040.7720154,26575.355914,21269.3669261,17449.3967625};
-static inline uint32_t trx_bd_trx_model_bd_board_a(unsigned i) {
-    if(i>=288) return 0;
-    unsigned part=i/24;
-    double x=2.0*(i%24)/23.0-1.0;
-    return trx_bd_trx_model_word(trx_bd_trx_model_cheb(trx_bd_trx_bd_board_a_fit+part*7,7,x));
-}
-
-
-#ifndef TRX_COMPACT_MODEL_MATH
-#define TRX_COMPACT_MODEL_MATH
-
-
-static inline long long trx_model_round(double x) {return (long long)(x+(x<0?-0.5:0.5));}
-
-
-#endif
-static const double trx_bd_trx_bd_board_b_fit[84]={265960.152483,325223.347541,51291.1620443,-42683.2534345,-15582.3887217,17915.573444,-22048.235113,688591.054912,198265.611937,87695.5302605,30583.9404501,-19952.7386825,-17547.2259506,-10140.794159,1093606.72399,190686.65592,14365.0263276,-15151.0111446,27172.5341946,46712.1812197,3942.54130165,4990900.27414,3497500.29418,-19433.6610322,-406482.775896,-367569.18185,-1138.651442,229614.046157,7430805.08511,-586039.366758,-110337.417765,-37810.9178598,-25828.4819852,-5246.23739861,7798.712904,4584400.65765,-2020259.80612,-8209.80328324,4646.43985043,-49919.7252477,43507.848321,-18566.6506766,-433391.881336,-2976638.11553,-36979.043758,87663.3799956,17514.8124894,9978.70370259,-15331.1736903,-5687308.06805,-1964264.09469,150215.338342,-21587.3850111,10612.771541,2190.58915796,7886.54726035,-8069905.93298,-240460.645745,300017.871899,-42413.0720492,-29619.9321134,10234.2327371,17506.1082833,-7082923.46331,965493.204063,4115.28319551,-4953.94430964,-6145.31204966,-14541.3563047,-10700.1759778,-4780160.24912,1346452.28246,-29548.8792646,-26528.4797431,31581.3228704,752.311162455,23359.0806354,-2004651.39725,1721211.50893,252152.841619,-41497.7052493,-34765.9000891,14295.7623701,35573.7750911};
-static inline uint32_t trx_bd_trx_model_bd_board_b(unsigned i) {
-    if(i>=288) return 0;
-    unsigned part=i/24;
-    double x=2.0*(i%24)/23.0-1.0;
-    return trx_bd_trx_model_word(trx_bd_trx_model_cheb(trx_bd_trx_bd_board_b_fit+part*7,7,x));
-}
-
-/* local: the boards are pure functions of i < 288 (LOCAL_CHANGES). */
-static uint32_t trx_bd_board_tab[2][288];
-static void trx_bd_board_fill(void)
-{
-    static int filled;
-    if (!filled) {
-        for (unsigned i = 0; i < 288; ++i) {
-            trx_bd_board_tab[0][i] = trx_bd_trx_model_bd_board_a(i);
-            trx_bd_board_tab[1][i] = trx_bd_trx_model_bd_board_b(i);
-        }
-        filled = 1;
-    }
-}
-static uint32_t trx_bd_trx_bd_board_a(unsigned i){return i < 288 ? trx_bd_board_tab[0][i] : 0;}
-static uint32_t trx_bd_trx_bd_board_b(unsigned i){return i < 288 ? trx_bd_board_tab[1][i] : 0;}
+#include "mdkit_trx_bd_a.h"
+#include "mdkit_trx_bd_b.h"
+static uint32_t trx_bd_trx_bd_board_a(unsigned i){return i<288?(uint32_t)trx_bd_a[i]&0xffffffu:0;}
+static uint32_t trx_bd_trx_bd_board_b(unsigned i){return i<288?(uint32_t)trx_bd_b[i]&0xffffffu:0;}
 
 
 
@@ -414,7 +344,6 @@ static inline uint32_t trx_bd_ring32m(uint32_t r)  { return (r & ~0x1fu) | ((r +
 static void trx_bd_md_trx_bd_init(void *state)
 {
     mdkit_trx_bd *s = (mdkit_trx_bd *)state;
-    trx_bd_board_fill();
     trx_bd_md_trx_events_init(&s->clock,&s->events);
     s->pos = 0;
     s->dec = s->strt = s->ptch = s->ramp = s->rdec = 0;
@@ -439,6 +368,7 @@ static void trx_bd_md_trx_bd_init(void *state)
 static void trx_bd_bd_build_controls(mdkit_trx_bd *s)
 {
     uint32_t p[13];trx_bd_trx_bd_packet(s->clock.current,p);
+    {uint32_t L=(uint32_t)(128.0f*s->clock.current[2]);p[3]=((L*L>>18)*L>>14)+3u;}
     s->dec=p[0];s->strt=p[1];s->ptch=p[2];s->ramp=p[3];s->rdec=p[4];
     for(unsigned i=0;i<5;++i)s->clip[i]=p[5+i];
     s->nois=p[10];s->spread=p[11];s->harm=p[12];
@@ -722,8 +652,37 @@ static const char *const trx_bd_md_trx_bd_control_names[MDKIT_TRX_BD_CONTROLS] =
     "PTCH", "DEC", "RAMP", "RDEC", "STRT", "NOIS", "HARM", "CLIP"
 };
 
+static void trx_latch(void *state)
+{
+  mdkit_trx_bd *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  trx_bd_bd_build_controls(s);
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_bd_md_trx_bd_set_control(state, i, v);
+  if (!((mdkit_trx_bd *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_bd *s = state;
+  unsigned published = 0;
+  while (blocks--) {
+    unsigned ev = trx_bd_md_trx_events_boundary(&s->clock, &s->events, 0);
+    published |= (ev & trx_bd_MD_TRX_PUBLISH) || s->clock.block == 1;
+  }
+  if (published)
+    trx_bd_bd_build_controls(s);
+}
 const mdkit_voice mdkit_voice_trx_bd = {
-    "TRX-BD", 16u, MDKIT_TRX_BD_CONTROLS, trx_bd_md_trx_bd_control_names,
-    sizeof(mdkit_trx_bd),
-    trx_bd_md_trx_bd_init, trx_bd_md_trx_bd_set_control, trx_bd_md_trx_bd_trigger, trx_bd_md_trx_bd_render, mdkit_trx_bd_defaults
+    "TRX-BD", 16u, MDKIT_TRX_BD_CONTROLS, trx_bd_md_trx_bd_control_names, sizeof(mdkit_trx_bd), trx_bd_md_trx_bd_init, trx_set, trx_bd_md_trx_bd_trigger, trx_bd_md_trx_bd_render, mdkit_trx_bd_defaults, trx_idle, trx_latch
 };

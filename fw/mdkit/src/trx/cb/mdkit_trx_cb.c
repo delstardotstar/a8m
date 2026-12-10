@@ -2,12 +2,13 @@
  * TRX-CB standalone synthesis voice.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_cb.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_cb_defaults[MDKIT_MAX_CONTROLS] = {
-    100, 50, 127, 127, 0, 0, 64, 64
+    64, 64, 64, 0, 64, 64, 0, 0
 };
 #define trx_cb_MD_MASK24 UINT32_C(0xffffff)
 #define trx_cb_MD_MASK48 UINT64_C(0xffffffffffff)
@@ -303,7 +304,9 @@ static const uint32_t trx_cb_control_word_10[128]={
  0x001400u,0x00142au,0x001455u,0x001480u,0x0014aau,0x0014d5u,0x001500u,0x00152au,
 };
 static void trx_cb_trx_cb_from_knobs(const float k[8],uint32_t p[11]){p[0]=trx_cb_control_word_0[(unsigned)k[1]];p[1]=trx_cb_control_word_1[(unsigned)k[5]];p[2]=trx_cb_control_word_2[(unsigned)k[0]];p[3]=trx_cb_control_word_3[(unsigned)k[0]];p[4]=trx_cb_control_word_4[(unsigned)k[4]];p[5]=trx_cb_control_word_5[(unsigned)k[4]];p[6]=trx_cb_control_word_6[(unsigned)k[3]];p[7]=trx_cb_control_word_7[(unsigned)k[3]];p[8]=trx_cb_control_word_8[(unsigned)k[2]];p[9]=trx_cb_control_word_9[(unsigned)k[2]];p[10]=trx_cb_control_word_10[(unsigned)k[5]];}
-static void trx_cb_cb_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)(raw[i]>>7);trx_cb_trx_cb_from_knobs(k,p);p[2]=711u+raw[0]/97u;p[3]=983u+raw[0]/82u;p[4]=6291455u-raw[4]*256u;p[5]=2097152u+raw[4]*256u;p[6]=p[7]=1966080u+raw[3]*384u;p[10]=raw[5]/3u;}
+/* Knob index per control: round(lane / 128) for the controls whose upward
+ * settle (lane 128 T - 3) plays as T on the MD, floor for the others. */
+static void trx_cb_cb_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)((raw[i]+((0xfbu>>i)&1u)*64u)>>7);trx_cb_trx_cb_from_knobs(k,p);p[2]=711u+raw[0]/97u;p[3]=983u+raw[0]/82u;p[4]=6291455u-raw[4]*256u;p[5]=2097152u+raw[4]*256u;p[6]=p[7]=1966080u+raw[3]*384u;p[10]=raw[5]/3u;}
 
 
 
@@ -335,15 +338,7 @@ static inline double trx_cb_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_cb_trx_model_offset_a_c[30]={-232.399680398,153.649305252,-56.7606534091,23.5448649658,-10.6578480114,4.79767127404,-81.056751598,22.7077837039,-2.96244673295,0.299532376803,0.0532892400568,-0.0105212089343,-39.1668372957,14.9894597998,-2.21767366486,0.405478971463,-0.0117738691504,0.138342962517,-15.9882689259,7.39288842873,-1.35951208431,0.190096146761,0.00637058241878,-0.116429618127,-5.5138140884,3.0706297243,-0.547032748071,0.15553066531,0.0144368154093,-0.0443455945788};
-static const double trx_cb_trx_model_offset_b_c[13]={-357.643862343,-265.373321533,59.3405978631,-17.7956076723,5.97881763422,-2.11982610249,0.784178870543,-0.267558388544,0.0889657720231,0.0650633677486,0.00493977326511,-0.0123225741715,-0.021290158449};
-static inline int trx_model_offset(unsigned i) {
-    if(i>=128) return (int)trx_model_round(trx_cb_trx_model_cheb(trx_cb_trx_model_offset_b_c,13,2.0*(i-128)/127.0-1.0));
-    unsigned part=i<8?0:i<16?1:i<32?2:i<64?3:4;
-    static const unsigned trx_cb_bounds[]={0,8,16,32,64,128};
-    unsigned lo=trx_cb_bounds[part],hi=trx_cb_bounds[part+1];
-    return (int)trx_model_round(trx_cb_trx_model_cheb(trx_cb_trx_model_offset_a_c+part*6,6,2.0*(i-lo)/(hi-lo-1)-1.0));
-}
+static inline int trx_model_offset(unsigned i) { return mdkit_law_trx_offset[i]; }
 static uint32_t trx_cb_trx_model_memory_calc(unsigned i) {
     if(i<256) return (uint32_t)trx_model_offset(i)&0xffffffu;
     unsigned x=i<4352?i-256:i-4352;
@@ -460,5 +455,32 @@ static void trx_cb_cb_block(mdkit_trx_cb*s)
 static void trx_cb_cb_render(void*state,float*out,unsigned frames)
 {mdkit_trx_cb*s=state;while(frames){if(!s->pos){trx_cb_cb_boundary(s);trx_cb_cb_block(s);}unsigned n=32-s->pos;if(n>frames)n=frames;for(unsigned i=0;i<n;++i)out[i]=(float)trx_cb_md_s24(s->block[s->pos+i])/8388608;frames-=n;out+=n;s->pos=(s->pos+n)&31;}}
 static const char*const trx_cb_names[]={"PTCH","DEC","ENH","DAMP","TONE","BUMP"};
-const mdkit_voice mdkit_voice_trx_cb={"TRX-CB",21,6,trx_cb_names,sizeof(mdkit_trx_cb),trx_cb_cb_init,trx_cb_cb_set,trx_cb_cb_trigger,trx_cb_cb_render, mdkit_trx_cb_defaults
+static void trx_latch(void *state)
+{
+  mdkit_trx_cb *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  { uint32_t bump = s->bump; trx_cb_cb_controls(s); s->bump = bump; }
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_cb_cb_set(state, i, v);
+  if (!((mdkit_trx_cb *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_cb *s = state;
+  while (blocks--)
+    trx_cb_cb_boundary(s);
+}
+const mdkit_voice mdkit_voice_trx_cb = {
+    "TRX-CB", 21, 6, trx_cb_names, sizeof(mdkit_trx_cb), trx_cb_cb_init, trx_set, trx_cb_cb_trigger, trx_cb_cb_render, mdkit_trx_cb_defaults, trx_idle, trx_latch
 };

@@ -12,7 +12,7 @@
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_mt_defaults[MDKIT_MAX_CONTROLS] = {
-    20, 20, 127, 127, 127, 80, 90, 64
+    22, 24, 127, 127, 127, 96, 96, 64
 };
 
 
@@ -985,7 +985,37 @@ static void mt_block(mdkit_pi_mt*s){
  mdkit_pi_mt_modal_filter(c);
  for(unsigned i=0;i<32;++i)s->block[i]=w[0x40+i];
 }
-static void mt_render(void*state,float*out,unsigned frames){mdkit_pi_mt*s=state;while(frames){if(s->pos==32){unsigned e=mdkit_events_boundary(&s->clock,&s->events,0);if(e&MDKIT_PI_PUBLISH)mt_controls(s);if(e&MDKIT_PI_FIRST)mt_activate(s);if(e&MDKIT_PI_TRIGGER){s->phase_hi=0x143691;s->phase_lo=0;s->excitation_fast=0x7fffac;}mt_block(s);s->pos=0;}unsigned n=32-s->pos;if(n>frames)n=frames;mdkit_pi_out(out, s->block + s->pos, n, s->events.triggered);   /* local: NEON (LOCAL_CHANGES) */frames-=n;out+=n;s->pos+=n;}}
+static void mt_render(void*state,float*out,unsigned frames){mdkit_pi_mt*s=state;while(frames){if(s->pos==32){unsigned e=mdkit_events_boundary(&s->clock,&s->events,0);if(e&MDKIT_PI_PUBLISH)mt_controls(s);if(e&MDKIT_PI_FIRST)mt_activate(s);if(e&MDKIT_PI_TRIGGER){s->phase_hi=0x143691;s->phase_lo=0;s->excitation_fast=0x7fffac;}if(s->events.triggered)mt_block(s);s->pos=0;}unsigned n=32-s->pos;if(n>frames)n=frames;mdkit_pi_out(out, s->block + s->pos, n, s->events.triggered);   /* local: NEON (LOCAL_CHANGES) */frames-=n;out+=n;s->pos+=n;}}
 static const char*const names[]={"PTCH","DEC","HARD","HAMR","TUNE","DAMP","SIZE","POS"};
-const mdkit_voice mdkit_voice_pi_mt={"PI-MT",66,8,names,sizeof(mdkit_pi_mt),mt_init,mt_target,mt_trigger,mt_render, mdkit_pi_mt_defaults
+static void pi_latch(void *state)
+{
+  mdkit_pi_mt *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  mt_controls(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  mt_target(state, i, v);
+  if (!((mdkit_pi_mt *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_mt *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    mt_controls(s);
+}
+const mdkit_voice mdkit_voice_pi_mt = {
+    "PI-MT", 66, 8, names, sizeof(mdkit_pi_mt), mt_init, pi_set, mt_trigger, mt_render, mdkit_pi_mt_defaults, pi_idle, pi_latch
 };

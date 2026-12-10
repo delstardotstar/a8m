@@ -26,6 +26,7 @@
 #include "update.h"
 #include "leds.h"
 #include "voices.h"
+#include "wavelist.h"
 #include "wdt.h"
 #include "mdkit_tables.h"
 
@@ -65,6 +66,19 @@ static void uart_num(const char *label, uint32_t v)
     }
 }
 
+#ifdef PROFILE_ZLOG
+void profile_zlog(const char *label, uint32_t v)
+{
+    if (v == 0xffffffffu) {
+        for (; *label; label++) {
+            REG(0x44e09000u) = (uint32_t)*label;
+        }
+        return;
+    }
+    uart_num(label, v);
+}
+#endif
+
 /* Raw voice output for emu/voicecost.py --check: default controls, one
  * trigger, CHECK_FRAMES samples rendered 32 at a time, as hex float bits.
  * Pitch-input voices start at middle C and move up CHECK_OCTAVES (Q16)
@@ -81,6 +95,13 @@ static void check_dump(void)
     float buf[32];
 
     v->init(check_state);
+    if (vd->flags & VF_WAVES) {
+        preset_set_machine(&preset.ch[0], PROFILE_VOICE);
+        do {
+            wavelist_poll();
+        } while (wavelist_busy() || !wavelist_set(0));
+        voice_set_waves(vd, check_state, wavelist_set(0));
+    }
     for (unsigned i = 0; i < vd->nparams; i++) {
         v->set_control(check_state, i, (unsigned)vd->params[i].def);
     }
@@ -111,11 +132,38 @@ static void check_dump(void)
 #ifndef PROFILE_RATE
 #define PROFILE_RATE 44100
 #endif
+#ifndef PROFILE_ZONES
+#define PROFILE_ZONES 4
+#endif
+#ifndef PROFILE_ZSCENE
+#define PROFILE_ZSCENE 0
+#endif
+#ifndef PROFILE_ZSAMPLES
+#define PROFILE_ZSAMPLES 1       /* leading sample zones of the default scene */
+#endif
+#ifndef PROFILE_ZSPLICE
+#define PROFILE_ZSPLICE 0
+#endif
+#ifndef PROFILE_ZOFS_PITCH
+#define PROFILE_ZOFS_PITCH 0
+#endif
+#ifndef PROFILE_ZOFS_LEVEL
+#define PROFILE_ZOFS_LEVEL 0
+#endif
 
 /* emu/plugin/blockcost.c: r0 >= 0 opens a cost window labelled r0, < 0 closes it. */
 __attribute__((noinline)) void profile_mark(int label)
 {
     __asm__ volatile("" :: "r"(label));
+}
+
+static int profile_same(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
 }
 
 static void profile_voice(void)
@@ -138,11 +186,12 @@ static void profile_voice(void)
     uart_num("LOADED ", (uint32_t)preset_number);
 #else
     for (int ch = 0; ch < CHANNELS; ch++) {
-        preset.ch[ch].machine = 0;
+        preset_set_machine(&preset.ch[ch], 0);
     }
 #endif
 #if PROFILE_VOICE == CARD_PROFILE
-#elif PROFILE_VOICE == SAMPLER_PROFILE || PROFILE_VOICE == SAMPLER_MOD_PROFILE || PROFILE_VOICE == SAMPLER_PM_PROFILE
+#elif PROFILE_VOICE == SAMPLER_PROFILE || PROFILE_VOICE == SAMPLER_MOD_PROFILE || PROFILE_VOICE == SAMPLER_PM_PROFILE || \
+    PROFILE_VOICE == ZONES_PROFILE
     /* 8 looping sample voices at 44.1 kHz (resampled), each its own channel. */
     static int32_t plane[48000 + 2 * SAMPLE_GUARD] __attribute__((aligned(16)));
     float re = 1e9f, im = 0.0f;
@@ -223,6 +272,110 @@ static void profile_voice(void)
             }
         }
 #endif
+#if PROFILE_VOICE == ZONES_PROFILE
+        /* Zones: the sample loop, then TRX-BD, PI-SD, SW-SAW, ADVANCE over
+         * PROFILE_ZONES (default 4) of them. PROFILE_ZSCENE=1: sample,
+         * TRX-BD, sample in CONTINUOUS on CV A; 2: TRX-BD, TRX-SD selected
+         * by CV A at each trigger (PROFILE_ZSPLICE: SpliceSmoothing).
+         * 3: PI-SD zones; 4: two GND-SIN zones, the second an octave up, CONTINUOUS.
+         * PROFILE_ZOFS_PITCH / _LEVEL: SW-SAW zone's offsets. */
+        {
+#if PROFILE_ZSCENE == 1
+            static const char *const names[3] = { "", "TRX-BD", "" };
+            int nz = 3;
+#elif PROFILE_ZSCENE == 2
+            static const char *const names[3] = { "TRX-BD", "TRX-SD", "" };
+            int nz = 2;
+#elif PROFILE_ZSCENE == 4
+            static const char *const names[2] = { "GND-SIN", "GND-SIN" };
+            int nz = 2;
+#elif PROFILE_ZSCENE == 3
+            static const char *const names[8] = { "PI-SD", "PI-SD", "PI-SD", "PI-SD", "PI-SD", "PI-SD", "PI-SD", "PI-SD" };
+            int nz = PROFILE_ZONES;
+#else
+            static const char *const names[3] = { "TRX-BD", "PI-SD", "SW-SAW" };
+            int nz = PROFILE_ZONES;
+#endif
+            sc->zones_rt = PROFILE_ZSCENE == 1 || PROFILE_ZSCENE == 4 ? ZSEL_CONT : PROFILE_ZSCENE == 2 ? ZSEL_GATE :
+#ifdef PROFILE_ZRANDOM
+                           ZSEL_RANDOM;
+#else
+                           ZSEL_ADVANCE;
+#endif
+            if (PROFILE_ZSCENE == 3) {
+                sc->zone[0].smp = 0;
+            }
+            sc->zones_cv = PROFILE_ZSCENE && PROFILE_ZSCENE != 3 ? CV_REL_A : 0;
+            sc->splice = PROFILE_ZSPLICE;
+#ifdef PROFILE_ZMIX
+            sc->zmix = PROFILE_ZMIX;
+#endif
+#ifdef PROFILE_ZHOLD
+            sc->hold = PROFILE_ZHOLD;
+#endif
+#ifdef PROFILE_ZPLAY
+            sc->play_mode = PROFILE_ZPLAY;
+#endif
+#ifdef PROFILE_ZREL
+            sc->release = PROFILE_ZREL;
+#endif
+#ifdef PROFILE_ZRT
+            sc->zones_rt = PROFILE_ZRT;
+#endif
+#ifdef PROFILE_ZSTEP
+            sc->stepm = ZS_VOLT;
+            sc->step = PROFILE_ZSTEP;
+#endif
+#ifdef PROFILE_ZBY
+            sc->rby = ZB_VOLT;
+#endif
+#ifdef PROFILE_ZWIDTH
+            sc->width = PROFILE_ZWIDTH;
+#endif
+            if (ch < 4 && PROFILE_ZSCENE != 4) {
+                preset.ch[ch].mod[D_PITCH] = (struct mod){ CV_REL_A, 0, 50 };
+#ifdef PROFILE_ZROUTES
+                preset.ch[ch].mod[D_LEVEL] = (struct mod){ CV_REL_A, 0, 20 };
+                preset.ch[ch].mod[D_PAN] = (struct mod){ CV_REL_A, 0, 50 };
+#endif
+            }
+            for (int k = 0; k < nz; k++) {
+                struct zone_cfg *zn = &sc->zone[k];
+                const char *nm = PROFILE_ZSCENE ? names[k] : k >= PROFILE_ZSAMPLES ? names[(k - PROFILE_ZSAMPLES) % 3] : "";
+
+                if (PROFILE_ZSCENE >= 2 || (k && nm[0])) {
+                    zone_defaults(zn);
+                    for (int i = 1; i < VOICE_COUNT; i++) {
+                        if (voices[i] && profile_same(voices[i]->name, nm)) {
+                            preset_zone_set_source(zn, i);
+                        }
+                    }
+                } else if (k) {
+                    zone_defaults(zn);
+                    *zn = sc->zone[0];
+                }
+                zn->minv = (int16_t)(k == nz - 1 ? -500 : PROFILE_ZSCENE == 2 ? 0 : 500 - 1000 * (k + 1) / nz);
+                if (PROFILE_ZSCENE == 4 && k == 1) {
+                    zn->pitch = 1200;
+                }
+#ifdef PROFILE_ZPAIR
+                /* 2, 4, 6, 8 Stereo/Right of the sample zones; their zone
+                 * boundaries sit 0.5 V off the master's (a split pair). */
+                if (ch & 1) {
+                    preset.ch[ch].mode = MODE_STEREO;
+                    zn->side = 1;
+                    if (k < nz - 1) {
+                        zn->minv = (int16_t)(zn->minv - 50);
+                    }
+                }
+#endif
+                if (!PROFILE_ZSCENE && k == 3) {
+                    zn->pitch = PROFILE_ZOFS_PITCH;
+                    zn->level = PROFILE_ZOFS_LEVEL;
+                }
+            }
+        }
+#endif
 #if PROFILE_VOICE == SAMPLER_MOD_PROFILE
         preset.ch[ch].mod[D_PITCH] = (struct mod){ CV_REL_A, 0, 50 };
         preset.ch[ch].mod[D_PAN] = (struct mod){ CV_REL_B, 0, 100 };
@@ -276,8 +429,56 @@ static void profile_voice(void)
         if (voices[PROFILE_VOICE]) {
             preset.ch[ch].s.play_mode = PLAY_ONESHOT;
         }
-        preset.ch[ch].pitch = (int16_t)(ch * 100);
+        preset.ch[ch].pitch = (int16_t)(ch * 100 + PROFILE_PITCH);
+#ifdef PROFILE_CTL
+        { static const int cc[8] = { PROFILE_CTL }; for (int i = 0; i < 8; i++) preset.ch[ch].s.zone[0].ctrl[i] = (uint8_t)cc[i]; }
+#endif
     }
+#endif
+#ifdef PROFILE_MSRC
+    /* SID-6581's MSRC channel choice (emu/msrc.py): channel 2 is a SID at C4 ringing the pitch of
+     * the channel MSRC_CTL picks; GND-SIN on channel 1 (a decoy at C3 unless it is the source) and on
+     * MSRC_SRC (-1: none), which starts at MSRC_S0 cents and moves up 7 semitones at frame MSRC_MOVE.
+     * Channel 2's output goes to the UART. */
+#ifndef MSRC_CTL
+#define MSRC_CTL 68
+#endif
+#ifndef MSRC_SRC
+#define MSRC_SRC 0
+#endif
+#ifndef MSRC_S0
+#define MSRC_S0 -1200
+#endif
+#define MSRC_MOVE 22400
+    preset_set_machine(&preset.ch[0], 42);
+    preset_set_machine(&preset.ch[1], 35);
+    preset.ch[0].pitch = -1200;
+    preset.ch[1].pitch = 0;
+    if (MSRC_SRC > 1) {
+        preset_set_machine(&preset.ch[MSRC_SRC], 42);
+        preset.ch[MSRC_SRC].pitch = MSRC_S0;
+        preset.ch[MSRC_SRC].s.play_mode = PLAY_ONESHOT;
+    } else if (MSRC_SRC == 0) {
+        preset.ch[0].pitch = MSRC_S0;
+    }
+    preset.ch[1].s.zone[0].ctrl[4] = 32;
+    preset.ch[1].s.zone[0].ctrl[5] = MSRC_CTL;
+    preset.ch[0].s.play_mode = preset.ch[1].s.play_mode = PLAY_ONESHOT;
+#ifdef MSRC_ZONE
+    /* MSRC_ZONE: channels 1 and 2 each move their machine to zone 2 (picked at 0 V) behind a
+     * GND-SIN zone 1 above 1 V, 19 semitones off: CHn reads channel n's current zone. */
+    for (int c = 0; c < 2; c++) {
+        struct sampler_cfg *s = &preset.ch[c].s;
+
+        s->zone[1] = s->zone[0];
+        preset_zone_set_source(&s->zone[0], 42);
+        s->zone[0].minv = 100;
+        s->zone[0].pitch = 1900;
+        s->zone[1].minv = -500;
+        s->range = ZR_SPLIT;
+    }
+#endif
+    uart_num("MSRC", 0);
 #endif
 #ifdef PROFILE_ONSETS
     /* START DELAY (with 99): a click on 1-6 and EFM-BD on 7-8, all fired
@@ -335,9 +536,34 @@ static void profile_voice(void)
         c->eq.q[0] = c->eq.q[2] = 9;
         c->filter.type = 1;
         c->filter.resonance = 40;
+#ifdef PROFILE_ZOVR
+        c->s.zone[2].eq = c->eq;
+        c->s.zone[2].eq.override = 1;
+        c->s.zone[2].eq.gain[0] = -60;
+        c->s.zone[2].filter = c->filter;
+        c->s.zone[2].filter.override = 1;
+        c->s.zone[2].filter.type = 2;
+        c->s.zone[2].filter.resonance = 90;
+#endif
 #if PROFILE_FX == 2
         c->filter.source[0] = -3;
         c->filter.amount[0] = 50;
+#endif
+#ifdef PROFILE_FXROUTE
+        /* Bits of PROFILE_FXROUTE, CV A on: 1 every EQ gain and frequency,
+         * 2 the cutoff, 4 a grain field, 8 the sends. */
+        for (int m = 0; m < TA_EQ_MODS && PROFILE_FXROUTE & 1; m++) {
+            c->eq.source[m] = -3;
+            c->eq.amount[m] = 60;
+        }
+        if (PROFILE_FXROUTE & 2) {
+            c->filter.source[0] = -3;
+            c->filter.amount[0] = 50;
+        }
+        if (PROFILE_FXROUTE & 4) {
+            c->grain.source[0] = -3;
+            c->grain.amount[0] = 50;
+        }
 #endif
     }
 #endif
@@ -353,6 +579,12 @@ static void profile_voice(void)
             }
             m->reverb_send[ch] = PROFILE_MIXFX & 2 ? 40 : 0;
             m->delay_send[ch] = PROFILE_MIXFX & 4 ? 30 : 0;
+#ifdef PROFILE_FXROUTE
+            if (PROFILE_FXROUTE & 8) {
+                m->send_route[ch][MIX_ROUTE_REVERB_SEND] = (struct mix_route){ -3, 60 };
+                m->send_route[ch][MIX_ROUTE_DELAY_SEND] = (struct mix_route){ -3, 60 };
+            }
+#endif
         }
         m->reverb_algo = 4;
 #ifdef PROFILE_WET
@@ -412,6 +644,17 @@ static void profile_voice(void)
     rec_setup.mon_level = 0;
     rec_poll();
 #endif
+#if defined(PROFILE_ZLOCK) && PROFILE_VOICE == ZONES_PROFILE
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        engine_zone_lock[ch] = PROFILE_ZLOCK;
+    }
+#endif
+#if (PROFILE_VOICE == ZONES_PROFILE && !defined(PROFILE_ZNOSETTLE)) || defined(PROFILE_CARD_SETTLE) || defined(MSRC_ZONE)
+    while (engine_zones_pending()) {
+        engine_service();
+        engine_zones_swap();
+    }
+#endif
     uint32_t worst = 0, worst_block = 0, sum = 0;
 #ifdef PROFILE_ONSETS
     uint32_t onset[AUDIO_OUTPUTS] = { 0 };
@@ -420,11 +663,26 @@ static void profile_voice(void)
     uint32_t hash = 0, chash[AUDIO_OUTPUTS + 2] = { 0 }, ihash = 0;
 #endif
 
+    /* A wave machine plays its (built-in) wave list: convert it before the timed blocks. */
+    if (PROFILE_VOICE < VOICE_COUNT && voices[PROFILE_VOICE] && (voices[PROFILE_VOICE]->flags & VF_WAVES)) {
+        do {
+            wavelist_poll();
+        } while (wavelist_busy() || !wavelist_set(0));
+    }
+#ifdef PROFILE_DUMP
+    uart_num("DUMPSTART\n", 0);
+#endif
     for (int b = 0; b < AUDIO_RATE / AUDIO_BLOCK; b++) {
         if (b % (PROFILE_EVERY * BLOCKS_PER_32) == 0) {
             engine_trigger(0);
+#ifdef PROFILE_MSRC
+            engine_trigger(1);
+            if (MSRC_SRC > 1) {
+                engine_trigger(MSRC_SRC);
+            }
+#endif
 #if PROFILE_VOICE == SAMPLER_PROFILE || PROFILE_VOICE == SAMPLER_MOD_PROFILE || PROFILE_VOICE == SAMPLER_PM_PROFILE || \
-    PROFILE_VOICE == PI_HEAVY_PROFILE || PROFILE_VOICE == PI_SCENE_PROFILE || PROFILE_VOICE == CARD_PROFILE || \
+    PROFILE_VOICE == ZONES_PROFILE || PROFILE_VOICE == PI_HEAVY_PROFILE || PROFILE_VOICE == PI_SCENE_PROFILE || PROFILE_VOICE == CARD_PROFILE || \
     defined(PROFILE_ALL8)
             for (int ch = 1; ch < CHANNELS; ch++) {
                 engine_trigger(ch);
@@ -476,13 +734,40 @@ static void profile_voice(void)
             ihash = (ihash * 31u + (uint32_t)in[f][0]) * 31u + (uint32_t)in[f][1];
         }
 #endif
+#ifdef PROFILE_DUMP
+        for (int f = 0; f < AUDIO_BLOCK; f++) {
+            for (int d = 7; d >= 0; d--) {
+                REG(0x44e09000u) = (uint32_t)"0123456789abcdef"[((uint32_t)out[f][PROFILE_DUMP] >> (4 * d)) & 15];
+            }
+            REG(0x44e09000u) = ' ';
+        }
+        REG(0x44e09000u) = '\n';
+#endif
+#ifdef PROFILE_MSRC
+        if (b * AUDIO_BLOCK == MSRC_MOVE && MSRC_SRC >= 0) {
+            preset.ch[MSRC_SRC].pitch = MSRC_S0 + 700;
+        }
+        for (int f = 0; f < AUDIO_BLOCK; f++) {
+            for (int d = 7; d >= 0; d--) {
+                REG(0x44e09000u) = (uint32_t)"0123456789abcdef"[((uint32_t)out[f][1] >> (4 * d)) & 15];
+            }
+            REG(0x44e09000u) = ' ';
+        }
+#endif
         profile_mark(-1);
+#if PROFILE_VOICE == ZONES_PROFILE
+        engine_service();
+        engine_zones_swap();
+#endif
         sum += t;
         if (t > worst) {
             worst = t;
             worst_block = (uint32_t)b;
         }
     }
+#ifdef PROFILE_DUMP
+    uart_num("DUMPEND\n", 0);
+#endif
     /* Under QEMU -icount the timer counts instructions (24 ticks/us). */
     uart_num("WORST ", worst);
     uart_num(" AT ", worst_block);
@@ -493,6 +778,11 @@ static void profile_voice(void)
         uart_num(k ? " " : "\nCHASH ", chash[k]);
     }
     uart_num("\nIHASH ", ihash);
+#endif
+#ifdef PROFILE_STATS
+    uart_num("\nSTATS overloads ", engine_status.overloads);
+    uart_num(" stolen ", engine_status.stolen);
+    uart_num(" voices_max ", engine_status.voices_max);
 #endif
 #ifdef PROFILE_ONSETS
     for (int k = 0; k < AUDIO_OUTPUTS; k++) {
@@ -622,6 +912,7 @@ int main(void)
     mmu_init();
     fpu_fast_mode();
     mdkit_tables_init();
+    mnmd_tables_init();
     diag_stage(STAGE_MAIN);
     clocks_init();
     diag_step(0);           /* pad table */
@@ -685,6 +976,7 @@ int main(void)
         DIAG_MAIN(DT_ENGINE_SERVICE, 0);
         engine_service();
         storage_poll();
+        wavelist_poll();
         update_poll();
         cal_poll();
         DIAG_MAIN(DT_REC, 0);

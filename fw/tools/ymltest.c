@@ -21,6 +21,7 @@
 #include "r80.h"
 #include "timelock.h"
 #include "voices.h"
+#include "wavecvt.h"
 #include "wav.h"
 #include "ops.h"
 #include "rec.h"
@@ -44,6 +45,9 @@ static void kinit(void)
 #define MAXL 4096
 
 static int cmpl(const void *a, const void *b) { return strcmp(a, b); }
+
+/* A legacy `Machine :` file is rewritten as machine zones: compare everything but those keys. */
+static int skip_machine;
 
 static int norm(const char *buf, size_t len, char out[][160])
 {
@@ -109,6 +113,7 @@ static int norm(const char *buf, size_t len, char out[][160])
                 if (norm[0]) strcat(norm, " ");
                 strncat(norm, t, sizeof(norm) - strlen(norm) - 1);
             }
+            if (skip_machine && (!strncmp(key, "machine", 7) || !strncmp(key, "mzone", 5))) continue;
             if (!strcmp(key, "zonescv") && strchr(norm, ' ')) *strchr(norm, ' ') = 0;
             {
                 static const struct { const char *k; const char *v; } def[] = {
@@ -219,7 +224,7 @@ static int one_file(const char *name, const char *buf, size_t len, size_t *maxke
 {
     static struct preset p, p2;
     static char out[1 << 17], out2[1 << 17];
-    int r, w, w2, diffs;
+    int r, w, w2, diffs, legacy;
 
     kinit();
     r = yml_parse(buf, len, &p, KEEP);
@@ -230,7 +235,19 @@ static int one_file(const char *name, const char *buf, size_t len, size_t *maxke
     w = yml_write(&p, KEEP, 7, out, sizeof(out));
     CHECK(w > 0, "%s: write %d", name, w);
     if (w <= 0) return 0;
+    out[w] = 0;
+    {
+        char *src = malloc(len + 1);
+
+        memcpy(src, buf, len);
+        src[len] = 0;
+        CHECK(strstr(src, "MZone") || strstr(src, "Machine") || !strstr(out, "MZone"), "%s: A8M key written for a stock file", name);
+        legacy = strstr(src, "\n    Machine : ") != NULL && strstr(out, "MZones : M") != NULL;
+        free(src);
+    }
+    skip_machine = legacy;
     diffs = compare(name, buf, len, out, (size_t)w);
+    skip_machine = 0;
     CHECK(diffs == 0, "%s: %d semantic diffs", name, diffs);
     kinit();
     CHECK(yml_parse(out, (size_t)w, &p2, KEEP) == YML_OK, "%s: reparse", name);
@@ -273,6 +290,13 @@ static void random_sampler(struct sampler_cfg *s)
     s->rev_cv = (uint8_t)rnd(CV_SRC_COUNT);
     s->pm_index = (int16_t)rnd(101);
     s->start_delay = (uint16_t)(rnd(2) ? 0 : rnd(SDELAY_MAX + 1));
+    s->range = (uint8_t)rnd(3);
+    s->hold = (uint8_t)rnd(3);
+    s->zmix = (uint8_t)rnd(3);
+    s->width = (uint8_t)(rnd(2) ? ZWIDTH_DEFAULT : rnd(ZWIDTH_DEFAULT + 1));
+    s->stepm = (uint8_t)rnd(2);
+    s->step = s->stepm == ZS_VOLT ? (int16_t)rnd_range(-1000, 1000) : 0;
+    s->rby = (uint8_t)rnd(2);
     for (int i = 0; i < SM_COUNT; i++) {
         if (rnd(3) == 0) {
             s->mod[i].src = (uint8_t)(1 + rnd(CV_SRC_COUNT - 1));
@@ -393,9 +417,8 @@ static void random_preset(struct preset *p)
     }
     for (int c = 0; c < CHANNELS; c++) {
         struct channel_cfg *ch = &p->ch[c];
-        const struct voice_desc *v;
-        ch->machine = (uint8_t)(rnd(4) ? rnd(VOICE_COUNT) : 0);
-        v = voices[ch->machine];
+        int n = rnd(3) ? rnd(ZONES + 1) : rnd(2);
+
         ch->mix_on = (uint8_t)rnd(2);
         ch->mode = (uint8_t)rnd(MODE_COUNT);
         ch->auto_trig = (uint8_t)rnd(2);
@@ -404,52 +427,112 @@ static void random_preset(struct preset *p)
         ch->mix = (int16_t)rnd_range(LEVEL_MIN, LEVEL_MAX);
         ch->pan = (int16_t)rnd_range(-100, 100);
         ch->bits = (int16_t)rnd_range(BITS_MIN, BITS_MAX);
-        for (int d = 0; d < D_COUNT; d++) {
+        for (int d = 0; d < D_CTRL; d++) {
             ch->mod[d].amt = AMT_DEFAULT(d);
-            if (d >= D_CTRL && (!v || (unsigned)(d - D_CTRL) >= v->nparams)) continue;
             if (rnd(2)) {
                 ch->mod[d].src = (uint8_t)rnd(CV_SRC_COUNT);
                 ch->mod[d].amt = (int16_t)rnd_range(-AMT_MAX, AMT_MAX);
                 if (ch->mod[d].src == CV_OFF) ch->mod[d].amt = AMT_DEFAULT(d);
             }
         }
-        for (unsigned i = 0; i < CONTROLS; i++) {
-            ch->ctrl[i] = 64;
-            if (v && i < v->nparams) ch->ctrl[i] = (uint8_t)rnd(128);
-        }
         random_sampler(&ch->s);
+        for (int z = 0; z < ZONES; z++) {
+            struct zone_cfg *zc = &ch->s.zone[z];
+            int machine = rnd(3) ? 0 : rnd_range(1, VOICE_COUNT - 1);
+
+            if (z >= n) {
+                zone_defaults(zc);
+                continue;
+            }
+            while (machine && !voices[machine]) machine = rnd_range(1, VOICE_COUNT - 1);
+            if (!machine) {
+                zc->smp = (uint16_t)(1 + rnd(5));
+                continue;
+            }
+            zone_defaults(zc);
+            zc->minv = (int16_t)rnd_range(-500, 500);
+            if (rnd(2)) zc->pitch = (int16_t)rnd_range(-9600, 6000);
+            if (rnd(2)) zc->level = (int16_t)rnd_range(-900, 60);
+            preset_zone_set_source(zc, machine);
+            for (unsigned i = 0; i < voices[machine]->nparams; i++) {
+                zc->ctrl[i] = (uint8_t)rnd(128);
+                if (rnd(2)) {
+                    zc->mod[i].src = (uint8_t)rnd(CV_SRC_COUNT);
+                    zc->mod[i].amt = (int16_t)rnd_range(-AMT_MAX, AMT_MAX);
+                    if (zc->mod[i].src == CV_OFF) zc->mod[i].amt = 100;
+                }
+            }
+        }
         random_eq(&ch->eq, 0);
         random_filter(&ch->filter, 0);
         random_grain(&ch->grain);
         random_tl(ch);
+        for (int z = 0; z < ZONES; z++) {
+            if (!ZONE_LIVE(&ch->s.zone[z]) || ch->s.zone[z].machine) ch->s.zone[z].beats = 0;
+        }
         for (int i = 0; i < PO_COUNT; i++) {
             static const int16_t lim[PO_COUNT] = { 15600, 1020, 1020, 310, 459, 459, 100, 100, 5000,
                                                    360, 360, 360, 127, 127, 127, 127, 127, 127, 127, 127 };
             ch->ofs[i] = (int16_t)(rnd(3) ? 0 : rnd_range(-lim[i], lim[i]));
         }
         for (int z = 0; z < ZONES; z++) {
+            if (!ZONE_LIVE(&ch->s.zone[z])) continue;
             random_eq(&ch->s.zone[z].eq, 1);
             random_filter(&ch->s.zone[z].filter, 1);
         }
-        if (v && rnd(3) == 0) {
-            for (unsigned i = 0; i < v->nparams; i++) ch->ctrl[i] = (uint8_t)v->params[i].def;
-        }
+    }
+    for (int c = 1; c < CHANNELS; c++) {
+        int pc = c;
+
+        while (pc > 0 && p->ch[pc].mode == MODE_STEREO) pc--;
+        if (pc != c) preset_copy_setup(&p->ch[c].s, &p->ch[pc].s);
     }
 }
 
-static int roundtrip(const char *name, const struct preset *p)
+static const char *hook_s(unsigned smp)
+{
+    static char b[8][8];
+    char *o = b[smp & 7];
+
+    o[0] = 's';
+    o[1] = (char)('0' + smp);
+    memcpy(o + 2, ".wav", 5);
+    return smp && smp < 8 ? o : 0;
+}
+
+static int kept_other(void)
+{
+    int n = 0;
+
+    for (uint32_t i = 0; i + 2 <= KEEP->used; i += 2u + KEEP->pool[i + 1]) {
+        n += strncmp((const char *)KEEP->pool + i + 2, "Sample", 6) != 0;
+    }
+    return n;
+}
+
+/* named: the writer names zones from smp (the firmware's way) and the
+ * names are read back into smp. */
+static int roundtrip(const char *name, const struct preset *p, int named)
 {
     static struct preset q;
+    static struct yml_samples sm;
     static char out[1 << 16];
     int w, r;
 
     kinit();
+    yml_sample_name = named ? hook_s : 0;
     w = yml_write(p, KEEP, 5, out, sizeof(out));
+    yml_sample_name = 0;
     CHECK(w > 0, "%s: write %d", name, w);
     if (w <= 0) return 0;
     r = yml_parse(out, (size_t)w, &q, KEEP);
     CHECK(r == YML_OK, "%s: parse %d", name, r);
-    CHECK(KEEP->used == 0 && KEEP->lost == 0, "%s: kept %u lost %u", name, KEEP->used, KEEP->lost);
+    CHECK(kept_other() == 0 && KEEP->lost == 0, "%s: kept %u lost %u", name, KEEP->used, KEEP->lost);
+    if (named) {
+        yml_samples(KEEP, &sm);
+        for (int c = 0; c < CHANNELS; c++)
+            for (int z = 0; z < ZONES; z++) q.ch[c].s.zone[z].smp = (uint16_t)(sm.name[c][z][0] ? sm.name[c][z][1] - '0' : 0);
+    }
     if (memcmp(p, &q, sizeof(q))) {
         failures++;
         printf("FAIL %s: struct differs\n", name);
@@ -471,11 +554,11 @@ static int in_range(const struct preset *p)
         if (p->xfade_cv[g] > 24 || p->xfade_width[g] < XFW_MIN || p->xfade_width[g] > XFW_MAX) return 0;
     for (int c = 0; c < CHANNELS; c++) {
         const struct channel_cfg *ch = &p->ch[c];
-        if (ch->machine >= VOICE_COUNT || ch->mode >= MODE_COUNT) return 0;
+        if (ch->s.zone[0].machine >= VOICE_COUNT || ch->mode >= MODE_COUNT) return 0;
         if (ch->pitch < SPITCH_MIN || ch->pitch > SPITCH_MAX || ch->level < SLEVEL_MIN || ch->level > LEVEL_MAX) return 0;
         if (ch->mix < LEVEL_MIN || ch->mix > LEVEL_MAX || ch->pan < -100 || ch->pan > 100) return 0;
         if (ch->bits < BITS_MIN || ch->bits > BITS_MAX || ch->mix_on > 1) return 0;
-        for (int i = 0; i < CONTROLS; i++) if (ch->ctrl[i] > 127) return 0;
+        for (int i = 0; i < CONTROLS; i++) if (ch->s.zone[0].ctrl[i] > 127) return 0;
         {
             const struct sampler_cfg *sc = &ch->s;
             if (sc->attack > ENV_MAX || sc->release > ENV_MAX || sc->play_mode > 1 || sc->loop_mode > 2) return 0;
@@ -492,7 +575,8 @@ static int in_range(const struct preset *p)
                 if (sc->mod[i].src >= CV_SRC_COUNT || sc->mod[i].amt < -AMT_MAX || sc->mod[i].amt > AMT_MAX) return 0;
         }
         for (int d = 0; d < D_COUNT; d++) {
-            if (ch->mod[d].src >= CV_SRC_COUNT || ch->mod[d].amt < -AMT_MAX || ch->mod[d].amt > AMT_MAX) return 0;
+            const struct mod *md = preset_mod((struct channel_cfg *)ch, d);
+            if (md->src >= CV_SRC_COUNT || md->amt < -AMT_MAX || md->amt > AMT_MAX) return 0;
         }
         for (int z = -1; z < ZONES; z++) {
             const struct eq_value *e = z < 0 ? &ch->eq : &ch->s.zone[z].eq;
@@ -559,6 +643,335 @@ static const char *hook_name(unsigned smp)
     return smp == 1 ? "one.wav" : smp == 2 ? "two.wav" : 0;
 }
 
+static void test_zone_sources(void)
+{
+    static const char legacy[] =
+        "Preset 5 :\n  Name : LEG ZONES\n  Channel 1 :\n    Machine : TRX-BD\n    ZonesRT : 3\n"
+        "    Zone 1 :\n      Sample : Sine.wav\n    Zone 2 :\n      Sample : Click.wav\n      MinVoltage : -5.00\n"
+        "  Channel 2 :\n    ChannelMode : 2\n    Machine : TRX-BD\n    MachineDEC : 9\n    Zone 1 :\n      Sample : Click.wav\n"
+        "  Channel 3 :\n    Zone 1 :\n      Sample : a.wav\n    Zone 2 :\n      Sample : b.wav\n"
+        "  ExtrasFormat : 3\n  EQ1Z1 : 1 0 349 0 0 677 0 0 1076 0 0\n  EQ3Z1 : 1 0 349 0 0 677 0 0 1076 0 0\n";
+    static struct preset p;
+    static struct yml_samples sm;
+    static char out[1 << 16];
+    int w;
+
+    printf("== 4d. zone sources\n");
+    kinit();
+    CHECK(yml_parse(legacy, sizeof(legacy) - 1, &p, KEEP) == YML_OK, "zsrc: parse");
+    CHECK(p.ch[0].s.zone[0].machine && p.ch[0].s.zone[0].minv == -500 && !p.ch[0].s.zone[0].smp &&
+          p.ch[0].s.zones_rt == ZSEL_ADVANCE, "zsrc: legacy machine is zone 1, ZonesRT kept");
+    CHECK(!ZONE_LIVE(&p.ch[0].s.zone[1]) && !p.ch[1].s.zone[0].machine && !ZONE_LIVE(&p.ch[1].s.zone[0]),
+          "zsrc: sections of machine and right channels dropped");
+    CHECK(p.ch[0].s.zone[0].ctrl[1] == 64 && p.ch[1].s.zone[0].ctrl[1] == 0, "zsrc: right's keys dropped");
+    CHECK(yml_samples(KEEP, &sm) == 2 && !sm.name[0][0][0] && !sm.name[1][0][0] &&
+          !strcmp(sm.name[2][0], "a.wav") && !strcmp(sm.name[2][1], "b.wav"), "zsrc: names by absolute zone");
+    CHECK(!p.ch[0].s.zone[0].eq.override && p.ch[2].s.zone[0].eq.override, "zsrc: zone-1 override dropped on machine only");
+    w = yml_write(&p, KEEP, 5, out, sizeof(out));
+    CHECK(w > 0, "zsrc: write");
+    if (w > 0) {
+        const char *c1, *c2;
+        out[w] = 0;
+        c1 = strstr(out, "Channel 1");
+        c2 = strstr(out, "Channel 2");
+        CHECK(c1 && c2 && !strstr(out, "Sine.wav") && !strstr(out, "Click.wav") && !strstr(out, "MachineDEC : 9"),
+              "zsrc: re-save has no Zone sections\n%s", out);
+        CHECK(strstr(c1, "MZones : M") && strstr(c1, "MZone1Source : TRX-BD") && strstr(c1, "MZone1MinVoltage : -5.00") &&
+              !strstr(out, "Machine :") && strstr(c1, "ZonesRT : 3") && !strstr(out, "EQ1Z1"), "zsrc: machine kept");
+    }
+    {
+        static const char adv[] =
+            "Preset 1 :\n  Channel 1 :\n    ZonesRT : 3\n    Zone 1 :\n      Sample : a.wav\n    Zone 2 :\n      Sample : b.wav\n"
+            "      MinVoltage : -2.50\n    Zone 3 :\n      Sample : c.wav\n    Zone 4 :\n      Sample : d.wav\n";
+
+        kinit();
+        CHECK(yml_parse(adv, sizeof(adv) - 1, &p, KEEP) == YML_OK && yml_samples(KEEP, &sm) == 4 &&
+              !strcmp(sm.name[0][0], "a.wav") && !strcmp(sm.name[0][3], "d.wav"), "zsrc: names at zones 1-4");
+    }
+    preset_set_machine(&p.ch[2], 5);
+    CHECK(p.ch[2].s.zone[0].machine == 5 && p.ch[2].s.zone[0].minv == -500 && !p.ch[2].s.zone[0].smp &&
+          !ZONE_LIVE(&p.ch[2].s.zone[1]), "zsrc: set machine replaces the sample zones");
+    printf("  ok\n");
+}
+
+/* ---- 01b: zone keys, ZONE SETUP ---- */
+
+static int has(const char *out, const char *what) { return strstr(out, what) != 0; }
+
+static const char *name_abc(unsigned smp)
+{
+    static const char *const n[] = { "a.wav", "b.wav", "c.wav", "d.wav" };
+    return smp >= 1 && smp <= 4 ? n[smp - 1] : 0;
+}
+
+static int write_named(const struct preset *p, char *out, size_t cap)
+{
+    int w;
+
+    kinit();
+    yml_sample_name = name_abc;
+    w = yml_write(p, KEEP, 1, out, cap);
+    yml_sample_name = 0;
+    if (w > 0) out[w] = 0;
+    return w;
+}
+
+static void test_mzones(void)
+{
+    static const char sms[] =
+        "Preset 1 :\n  Channel 1 :\n    MZones : SMS\n    MZoneRange : 1\n    MZone2Source : TRX-BD\n"
+        "    MZone2MinVoltage : 1.00\n    MZone2PitchOffset : +1.00\n    MZone2DEC : 40\n"
+        "    Zone 1 :\n      Sample : a.wav\n      MinVoltage : 3.00\n    Zone 2 :\n      Sample : b.wav\n"
+        "      PitchOffset : +2.00\n"
+        "  ExtrasFormat : 3\n  EQ1Z2 : 1 0 349 0 0 677 0 0 1076 0 0\n  MZoneEQ1Z2 : 1 0 349 3 0 677 0 0 1076 0 0\n"
+        "  MZoneFILT1Z2 : 1 677 10 50\n  TimeLock1Z2 : 4\n";
+    static struct preset p, q;
+    static struct yml_samples sm;
+    static char out[1 << 16];
+    const struct sampler_cfg *s = &p.ch[0].s;
+    int w;
+
+    printf("== 4e. MZones, ZONE SETUP keys\n");
+    kinit();
+    CHECK(yml_parse(sms, sizeof(sms) - 1, &p, KEEP) == YML_OK && KEEP->lost == 0, "mz: parse");
+    CHECK(!s->zone[0].machine && s->zone[1].machine && !s->zone[2].machine && !s->zone[1].smp, "mz: layout S M S");
+    CHECK(s->zone[1].minv == 100 && s->zone[1].pitch == 100 && s->zone[0].minv == 300 && s->zone[2].pitch == 200,
+          "mz: zone keys land by absolute zone / compact section");
+    {
+        const struct voice_desc *v = voices[s->zone[1].machine];
+        int at = -1;
+
+        for (unsigned i = 0; v && i < v->nparams; i++) if (!strcmp(v->params[i].name, "DEC")) at = (int)i;
+        CHECK(v && !strcmp(v->name, "TRX-BD") && at >= 0 && s->zone[1].ctrl[at] == 40, "mz: param");
+    }
+    CHECK(yml_samples(KEEP, &sm) == 2 && !strcmp(sm.name[0][0], "a.wav") && !strcmp(sm.name[0][2], "b.wav") &&
+          !sm.name[0][1][0], "mz: names at absolute zones 1 and 3");
+    CHECK(s->range == ZR_0_5, "mz: MZoneRange");
+    CHECK(s->zone[2].eq.override && s->zone[1].eq.override && s->zone[1].eq.gain[0] == 3 && s->zone[1].filter.override &&
+          !s->zone[0].eq.override && s->zone[2].beats == 4 && s->zone[1].beats == 0,
+          "mz: Tallent keys by compact sample number / MZone prefix");
+    p.ch[0].s.zone[0].smp = 1;
+    p.ch[0].s.zone[2].smp = 2;
+    w = write_named(&p, out, sizeof(out));
+    CHECK(w > 0, "mz: write");
+    if (w > 0) {
+        const char *c1 = strstr(out, "Channel 1");
+
+        CHECK(c1 && has(out, "MZones : SMS") && has(out, "MZoneRange : 1") && has(out, "MZone2Source : TRX-BD") &&
+              has(out, "    Zone 1 :\n      Sample : a.wav\n") && has(out, "    Zone 2 :\n      Sample : b.wav\n") &&
+              !has(out, "Zone 3") && has(out, "  EQ1Z2 :") && has(out, "  MZoneEQ1Z2 :") && has(out, "  MZoneFILT1Z2 :") &&
+              has(out, "  TimeLock1Z2 : 4") && !has(out, "MZone1") && !has(out, "MZone3"), "mz: written form\n%s", out);
+    }
+    CHECK(roundtrip("mz S M S", &p, 1), "mz: round trip");
+    {
+        static const char bad[] =
+            "Preset 1 :\n  Channel 1 :\n    MZones : SMSM\n    MZone2Source : NOPE\n    MZone4Source : TRX-BD\n"
+            "    MZone2MinVoltage : 1.00\n    MZone4MinVoltage : -5.00\n"
+            "    Zone 1 :\n      Sample : a.wav\n    Zone 2 :\n      Sample : b.wav\n";
+
+        kinit();
+        CHECK(yml_parse(bad, sizeof(bad) - 1, &p, KEEP) == YML_OK, "mz: unknown source parse");
+        s = &p.ch[0].s;
+        CHECK(!s->zone[0].machine && !s->zone[1].machine && s->zone[2].machine && s->zone[2].minv == -500 &&
+              !s->zone[3].machine && yml_samples(KEEP, &sm) == 2 && !strcmp(sm.name[0][1], "b.wav") &&
+              !sm.name[0][2][0], "mz: unknown source dropped, later zones close up");
+    }
+    {
+        static const char eq[] =
+            "Preset 1 :\n  Channel 1 :\n    MZones : SMM\n    MZone2Source : NOPE\n    MZone3Source : TRX-BD\n"
+            "    Zone 1 :\n      Sample : a.wav\n"
+            "  ExtrasFormat : 3\n  MZoneEQ1Z2 : 1 0 349 3 0 677 0 0 1076 0 0\n  MZoneEQ1Z3 : 1 0 349 9 0 677 0 0 1076 0 0\n";
+
+        kinit();
+        CHECK(yml_parse(eq, sizeof(eq) - 1, &p, KEEP) == YML_OK, "mz: eq parse");
+        s = &p.ch[0].s;
+        w = yml_write(&p, KEEP, 1, out, sizeof(out));
+        if (w > 0) out[w] = 0;
+        CHECK(s->zone[1].machine && s->zone[1].eq.override && s->zone[1].eq.gain[0] == 9 && w > 0 && !has(out, "MZoneEQ1Z3"),
+              "mz: MZoneEQ follows its zone past a dropped source");
+    }
+    {
+        static const char rng[] = "Preset 1 :\n  Channel 1 :\n    MZoneRange : 7\n    Zone 1 :\n      Sample : a.wav\n";
+
+        kinit();
+        CHECK(yml_parse(rng, sizeof(rng) - 1, &p, KEEP) == YML_OK && p.ch[0].s.range == ZR_SPLIT,
+              "mz: invalid MZoneRange reads as absent");
+    }
+    {
+        static const char gap[] =
+            "Preset 1 :\n  Channel 1 :\n    MZones : SSM\n    MZone3Source : TRX-BD\n    Zone 1 :\n      Sample : a.wav\n";
+
+        kinit();
+        CHECK(yml_parse(gap, sizeof(gap) - 1, &p, KEEP) == YML_OK && p.ch[0].s.zone[1].machine && !p.ch[0].s.zone[2].machine,
+              "mz: a sample letter without a Zone section closes up");
+    }
+    {
+        static const char stock[] =
+            "Preset 1 :\n  Channel 1 :\n    Zone 1 :\n      Sample : gone.wav\n  Channel 2 :\n    Zone 1 :\n      Sample : a.wav\n";
+
+        kinit();
+        CHECK(yml_parse(stock, sizeof(stock) - 1, &p, KEEP) == YML_OK, "mz: stock parse");
+        p.ch[0].s.zone[0].smp = 0;
+        p.ch[1].s.zone[0].smp = 1;
+        yml_sample_name = name_abc;
+        w = yml_write(&p, KEEP, 1, out, sizeof(out));
+        yml_sample_name = 0;
+        if (w > 0) out[w] = 0;
+        CHECK(w > 0 && !has(out, "MZone"), "mz: a stock file whose zone sample is gone writes no MZone keys\n%s", out);
+    }
+    {
+        static const char legacy_and_mz[] =
+            "Preset 1 :\n  Channel 1 :\n    Machine : TRX-BD\n    MZones : MM\n    MZone1Source : EFM-BD\n"
+            "    MZone2Source : EFM-SD\n  Channel 2 :\n    ChannelMode : 2\n    Zone 1 :\n      Sample : a.wav\n";
+
+        kinit();
+        CHECK(yml_parse(legacy_and_mz, sizeof(legacy_and_mz) - 1, &p, KEEP) == YML_OK &&
+              p.ch[0].s.zone[0].machine && p.ch[0].s.zone[1].machine && yml_samples(KEEP, &sm) == 1 &&
+              !strcmp(sm.name[1][0], "a.wav"), "mz: MZones wins over Machine, the right keeps its own zone");
+    }
+    /* PlayMode on mixed channels. */
+    {
+        int trx = 0, sine = 0;
+
+        for (int i = 1; i < VOICE_COUNT; i++) {
+            if (!voices[i]) continue;
+            if (!(voices[i]->flags & VF_GATED) && !trx) trx = i;
+            if ((voices[i]->flags & VF_GATED) && !sine) sine = i;
+        }
+        preset_init(&p);
+        p.ch[0].s.zone[0].minv = 100;
+        preset_zone_set_source(&p.ch[0].s.zone[0], trx);
+        p.ch[0].s.zone[1].smp = 1;
+        p.ch[0].s.zone[1].minv = -500;
+        p.ch[0].s.range = ZR_SPLIT;
+        p.ch[0].s.play_mode = PLAY_ONESHOT;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "PlayMode : 1") && roundtrip("mz play 1shot", &p, 1), "mz: PlayMode written on [M, S] 1-SHOT");
+        p.ch[0].s.play_mode = PLAY_GATED;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && !has(out, "PlayMode") && roundtrip("mz play gated", &p, 1), "mz: no PlayMode on [M, S] GATED");
+        preset_init(&p);
+        p.ch[0].s.zone[0].minv = -500;
+        preset_zone_set_source(&p.ch[0].s.zone[0], trx);
+        p.ch[0].s.play_mode = PLAY_GATED;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "PlayMode : 0") && roundtrip("mz trx gated", &p, 1), "mz: lone TRX GATED writes PlayMode 0");
+        preset_init(&p);
+        p.ch[0].s.zone[0].minv = -500;
+        preset_zone_set_source(&p.ch[0].s.zone[0], sine);
+        p.ch[0].s.zone[1].smp = 1;
+        p.ch[0].s.zone[1].minv = -500;
+        p.ch[0].s.zone[0].minv = 0;
+        p.ch[0].s.play_mode = PLAY_GATED;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && !has(out, "PlayMode") && roundtrip("mz sine gated", &p, 1), "mz: [Sine, S] GATED writes none");
+    }
+    /* Defaults and keys: stock files write no A8M keys. */
+    {
+        preset_init(&p);
+        for (int z = 0; z < 4; z++) {
+            p.ch[0].s.zone[z].smp = (uint16_t)(z + 1);
+            p.ch[0].s.zone[z].minv = z == 3 ? -500 : (int16_t)(200 - 200 * z);
+        }
+        p.ch[0].s.range = ZR_SPLIT;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && !has(out, "MZone"), "mz: SPLIT zones write no setup key");
+        p.ch[0].s.range = ZR_PM5;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneRange : 0") && roundtrip("mz pm5", &p, 1), "mz: PM5 on a channel with zones writes MZoneRange 0");
+        p.ch[1].s.range = ZR_SPLIT;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneRange : 2") && roundtrip("mz empty split", &p, 1), "mz: SPLIT on an empty channel writes 2");
+        p.ch[0].s.range = ZR_SPLIT;
+        p.ch[1].s.range = ZR_PM5;
+        p.ch[0].s.hold = ZH_ALL;
+        p.ch[0].s.zmix = ZX_XFADE;
+        p.ch[0].s.width = 0;
+        p.ch[0].s.stepm = ZS_VOLT;
+        p.ch[0].s.step = 50;
+        p.ch[0].s.rby = ZB_VOLT;
+        p.ch[0].s.mod[SM_WIDTH].src = CV_ABS;
+        p.ch[0].s.mod[SM_WIDTH].amt = 100;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneHold : 2") && has(out, "MZoneMix : 1") && has(out, "MZoneWidth : 0") &&
+              has(out, "MZoneStep : +0.50") && has(out, "MZoneBy : VOLT") && has(out, "MZoneWidthMod : 1A 1.00") &&
+              roundtrip("mz setup", &p, 1), "mz: setup keys");
+        for (int v = -1000; v <= 1000; v += 7) {
+            char want[32];
+
+            p.ch[0].s.step = (int16_t)v;
+            w = write_named(&p, out, sizeof(out));
+            snprintf(want, sizeof(want), "MZoneStep : %c%d.%02d", v < 0 ? '-' : '+', abs(v) / 100, abs(v) % 100);
+            CHECK(w > 0 && has(out, want) && roundtrip("mz linear", &p, 1), "mz: LINEAR %d written and read back", v);
+        }
+        p.ch[0].s.step = -1;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneStep : -0.01") && roundtrip("mz linear -0.01", &p, 1), "mz: LINEAR -0.01");
+        p.ch[0].s.step = -1000;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneStep : -10.00") && roundtrip("mz linear -10", &p, 1), "mz: LINEAR -10.00");
+        p.ch[0].s.stepm = ZS_ZONE;
+        p.ch[0].s.step = 0;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && !has(out, "MZoneStep") && roundtrip("mz index", &p, 1), "mz: INDEX writes no MZoneStep");
+        p.ch[0].s.stepm = ZS_VOLT;
+        p.ch[0].s.step = 0;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && has(out, "MZoneStep : +0.00") && roundtrip("mz volt0", &p, 1), "mz: STEP +0.00 volts written");
+    }
+    /* Stereo/Right: the right loads with its master's setup and writes none. */
+    {
+        static const char pair[] =
+            "Preset 1 :\n  Channel 1 :\n    MZoneRange : 0\n    MZoneHold : 1\n    MZoneWidth : 40\n    MZoneStep : AUTO\n"
+            "    MZoneBy : VOLT\n    MZoneWidthMod : 2B 0.50\n    Zone 1 :\n      Sample : a.wav\n"
+            "  Channel 2 :\n    ChannelMode : 2\n    MZoneRange : 2\n";
+
+        kinit();
+        CHECK(yml_parse(pair, sizeof(pair) - 1, &p, KEEP) == YML_OK, "mz: pair parse");
+        CHECK(p.ch[1].s.range == ZR_PM5 && p.ch[1].s.hold == ZH_PITCH && p.ch[1].s.width == 40 &&
+              p.ch[1].s.stepm == ZS_VOLT && p.ch[1].s.step == 1000 && p.ch[1].s.rby == ZB_VOLT && p.ch[1].s.mod[SM_WIDTH].src == p.ch[0].s.mod[SM_WIDTH].src &&
+              !ZONE_LIVE(&p.ch[1].s.zone[0]), "mz: right loads with the master's setup");
+        w = yml_write(&p, KEEP, 1, out, sizeof(out));
+        CHECK(w > 0, "mz: pair write");
+        out[w > 0 ? w : 0] = 0;
+        CHECK(strstr(out, "Channel 2") && !strstr(strstr(out, "Channel 2"), "MZone"), "mz: right writes no MZone key");
+        kinit();
+        static const char stock[] =
+            "Preset 1 :\n  Channel 1 :\n    Zone 1 :\n      Sample : a.wav\n  Channel 2 :\n    ChannelMode : 2\n";
+
+        CHECK(yml_parse(stock, sizeof(stock) - 1, &p, KEEP) == YML_OK && p.ch[1].s.range == ZR_SPLIT,
+              "mz: stock pair's right is SPLIT");
+    }
+    /* A machine master whose Stereo/Right holds its own sample survives save and reload (01a review R2). */
+    {
+        preset_init(&p);
+        p.ch[1].mode = MODE_STEREO;
+        p.ch[0].s.zone[0].minv = -500;
+        preset_zone_set_source(&p.ch[0].s.zone[0], 1);
+        p.ch[1].s.zone[0].smp = 2;
+        p.ch[1].s.zone[0].minv = -500;
+        p.ch[1].s.range = p.ch[0].s.range = ZR_SPLIT;
+        w = write_named(&p, out, sizeof(out));
+        CHECK(w > 0 && !has(out, "Machine :") && has(out, "MZones : M") && roundtrip("mz machine master + own right", &p, 1),
+              "mz: machine master + right's own sample round trip");
+    }
+    /* RANGE on load. */
+    {
+        static const char src[] =
+            "Preset 1 :\n  Channel 1 :\n    Zone 1 :\n      Sample : a.wav\n  Channel 2 :\n    Pitch : 1.00\n"
+            "  Channel 3 :\n    Machine : TRX-BD\n";
+
+        kinit();
+        CHECK(yml_parse(src, sizeof(src) - 1, &p, KEEP) == YML_OK && p.ch[0].s.range == ZR_SPLIT &&
+              p.ch[1].s.range == ZR_PM5 && p.ch[2].s.range == ZR_SPLIT && p.ch[3].s.range == ZR_PM5 &&
+              p.ch[0].s.width == 100 && p.ch[0].s.stepm == ZS_ZONE && p.ch[0].s.rby == ZB_ZONE,
+              "mz: absent MZoneRange: zones SPLIT, empty PM5, defaults");
+    }
+    /* Legacy re-save: no A8M key on a file without any. */
+    printf("  ok\n");
+    (void)q;
+}
+
 static void test_samples(void)
 {
     static const char src[] =
@@ -578,21 +991,21 @@ static void test_samples(void)
     kinit();
     CHECK(yml_parse(src, sizeof(src) - 1, &p, KEEP) == YML_OK, "samples: parse");
     n = yml_samples(KEEP, &sm);
-    CHECK(n == 5, "samples: found %d", n);
+    CHECK(n == 4, "samples: found %d", n);
     CHECK(!strcmp(sm.name[0][0], "kick.wav"), "samples: [0][0] '%s'", sm.name[0][0]);
     CHECK(!strcmp(sm.name[0][1], "Snare Hit.WAV"), "samples: [0][1] '%s'", sm.name[0][1]);
     CHECK(!strcmp(sm.name[2][7], "later.wav"), "samples: [2][7] '%s'", sm.name[2][7]);
     CHECK(!sm.name[3][0][0], "samples: empty value / channel-level key");
     CHECK(!sm.name[4][0][0], "samples: 49-char name kept");
     CHECK(strlen(sm.name[5][0]) == 47, "samples: 47-char name dropped");
-    CHECK(!strcmp(sm.name[7][0], "tone.wav"), "samples: machine channel zone");
+    CHECK(!sm.name[7][0][0] && preset_machine(&p.ch[7]), "samples: machine channel zone dropped");
     CHECK(!sm.name[1][0][0] && !sm.name[0][2][0], "samples: phantom");
     /* The zone lines still round-trip verbatim. */
     w = yml_write(&p, KEEP, 1, out, sizeof(out));
     CHECK(w > 0 && strstr(out, "      SAMPLE : Snare Hit.WAV\n") && strstr(out, "      MinVoltage : -1.00\n"),
           "samples: written back");
     kinit();
-    CHECK(w > 0 && yml_parse(out, (size_t)w, &p, KEEP) == YML_OK && yml_samples(KEEP, &sm) == 5 &&
+    CHECK(w > 0 && yml_parse(out, (size_t)w, &p, KEEP) == YML_OK && yml_samples(KEEP, &sm) == 4 &&
           !strcmp(sm.name[2][7], "later.wav"), "samples: reparse");
     CHECK(yml_samples(NULL, &sm) == 0 && !sm.name[0][0][0], "samples: NULL keep");
     /* Firmware: names come from zone_cfg.smp; zones without one are left out. */
@@ -692,6 +1105,315 @@ static void test_pair_keys(void)
     }
 }
 
+/* MRightControl<n> is a control's slot. 2026.4.0 wrote it for its control order (PI-BD had HARD in
+ * slot 3, now gone), so a file without MRightLayout is remapped by control name, the offset of a
+ * removed control dropped, along with that control's Machine<ctl> keys; a file with the marker is
+ * taken as is, and the save writes it where an offset is set. */
+static void test_control_layout(void)
+{
+    static const char old[] =
+        "Preset 1 :\n  Channel 1 :\n    Machine : PI-BD\n    MachinePTCH : 64\n    MachineDEC : 35\n"
+        "    MachineHARD : 100\n    MachineHARDMod : 0B 0.50\n    MachineHAMR : 11\n    MachineTENS : 22\n"
+        "    MachineDAMP : 33\n    MachineDAMPMod : 0C 0.25\n"
+        "  Channel 2 :\n    ChannelMode : 2\n    MRightControl2 : -2\n    MRightControl3 : +5\n"
+        "    MRightControl4 : +10\n    MRightControl5 : -20\n    MRightControl6 : -30\n"
+        "  Channel 3 :\n    Machine : SID-6581\n  Channel 4 :\n    ChannelMode : 2\n    MRightControl4 : +9\n";
+    static const char fresh[] =
+        "Preset 1 :\n  Channel 1 :\n    Machine : PI-BD\n    MachinePTCH : 64\n"
+        "  Channel 2 :\n    ChannelMode : 2\n    MRightControl3 : +5\n    MRightLayout : 1\n";
+    static struct preset p, q;
+    static char out[1 << 16];
+    const int hamr = 2, tens = 3, damp = 4;
+    const struct voice_desc *v;
+    int w;
+
+    printf("== control layout\n");
+    kinit();
+    CHECK(yml_parse(old, sizeof(old) - 1, &p, KEEP) == YML_OK && KEEP->used == 0, "layout: parse old, nothing kept (%u)", (unsigned)KEEP->used);
+    v = voices[p.ch[0].s.zone[0].machine];
+    CHECK(v && v->nparams == 5 && !strcmp(v->params[damp].name, "DAMP"), "layout: PI-BD controls");
+    CHECK(p.ch[1].ofs[PO_CTRL + 1] == -2 && p.ch[1].ofs[PO_CTRL + hamr] == 10 && p.ch[1].ofs[PO_CTRL + tens] == -20 &&
+          p.ch[1].ofs[PO_CTRL + damp] == -30 && p.ch[1].ofs[PO_CTRL + 5] == 0,
+          "layout: old HAMR/TENS/DAMP offsets follow their controls, HARD's dropped (%d %d %d)",
+          p.ch[1].ofs[PO_CTRL + hamr], p.ch[1].ofs[PO_CTRL + tens], p.ch[1].ofs[PO_CTRL + damp]);
+    CHECK(p.ch[0].s.zone[0].ctrl[hamr] == 11 && p.ch[0].s.zone[0].ctrl[damp] == 33 && p.ch[0].s.zone[0].mod[damp].src != CV_OFF &&
+          p.ch[0].s.zone[0].mod[hamr].src == CV_OFF, "layout: Machine<ctl> keys are by name");
+    CHECK(p.ch[3].ofs[PO_CTRL + 3] == 9, "layout: a voice with no change keeps its slots");
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    CHECK(w > 0, "layout: write");
+    if (w > 0) {
+        out[w] = 0;
+        CHECK(strstr(out, "    MRightLayout : 1\n") && strstr(out, "    MRightControl3 : +10\n") &&
+              strstr(out, "    MRightControl4 : -20\n") && strstr(out, "    MRightControl5 : -30\n") && !strstr(out, "HARD"),
+              "layout: saved in the new order with the marker\n%s", out);
+        kinit();
+        CHECK(yml_parse(out, (size_t)w, &q, KEEP) == YML_OK && !memcmp(&p, &q, sizeof(p)), "layout: reparse is the same");
+    }
+    kinit();
+    CHECK(yml_parse(fresh, sizeof(fresh) - 1, &p, KEEP) == YML_OK && p.ch[1].ofs[PO_CTRL + 2] == 5 && p.ch[1].ofs[PO_CTRL + 3] == 0,
+          "layout: marked file is taken as is");
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    out[w > 0 ? w : 0] = 0;
+    CHECK(w > 0 && strstr(out, "    MRightControl3 : +5\n") && strstr(out, "    MRightLayout : 1\n"), "layout: marked file saves the same");
+    p.ch[1].ofs[PO_CTRL + 2] = 0;
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    out[w > 0 ? w : 0] = 0;
+    CHECK(w > 0 && !strstr(out, "MRightLayout"), "layout: no control offset, no marker");
+}
+
+/* DP-WAVE SYNC and SID-6581 MSRC pick a channel. A file without MachineSources reads DP-WAVE's SYNC
+ * as "previous channel" CH(n-1) (channel 1: CH8) and SID's MSRC as 2026.4.0 wrote it: MFRQ (below
+ * 64) is OWN, PRCH (64 and up) the previous note on the voice, PREV; OFF and OWN stay; a file
+ * with MachineSources is taken as is, and the save writes it. */
+static void test_source_choice(void)
+{
+    static const char old[] =
+        "Preset 1 :\n  Channel 1 :\n    Machine : DP-WAVE\n    MachineSYNC : 100\n    MachineSFRQ : 30\n"
+        "  Channel 2 :\n    Machine : DP-WAVE\n    MachineSYNC : 60\n"
+        "  Channel 3 :\n    Machine : SID-6581\n    MachineMSRC : 90\n    MachineMFRQ : 10\n"
+        "  Channel 4 :\n    Machine : SID-6581\n    MachineMSRC : 20\n"
+        "  Channel 5 :\n    Machine : DP-WAVE\n    MachineSYNC : 20\n"
+        "  Channel 8 :\n    Machine : SID-6581\n    MachineMSRC : 64\n"
+        "  Channel 6 :\n    Machine : SID-6581\n    MachineMSRC : 60\n";
+    static const char fresh[] =
+        "Preset 1 :\n  Channel 1 :\n    Machine : DP-WAVE\n    MachineSYNC : 100\n    MachineSources : 1\n"
+        "  Channel 3 :\n    Machine : SID-6581\n    MachineMSRC : 90\n    MachineSources : 1\n";
+    static struct preset p, q;
+    static char out[1 << 16];
+    const struct voice_desc *wv, *sid;
+    int w;
+
+    printf("== source choice\n");
+    kinit();
+    CHECK(yml_parse(old, sizeof(old) - 1, &p, KEEP) == YML_OK, "source: parse old");
+    wv = voices[p.ch[0].s.zone[0].machine];
+    sid = voices[p.ch[2].s.zone[0].machine];
+    CHECK(wv && sid && voice_source_ctl(wv) == 4 && voice_source_ctl(sid) == 5, "source: voices");
+    CHECK(p.ch[0].s.zone[0].ctrl[4] == param_choice_value(wv->params[4].choice, wv->params[4].src_first + 7), "source: ch1 SYNC -> CH8, got %d", p.ch[0].s.zone[0].ctrl[4]);
+    CHECK(param_choice_index(wv->params[4].choice, p.ch[1].s.zone[0].ctrl[4]) == 1 && p.ch[1].s.zone[0].ctrl[4] == 60, "source: INT stays OWN");
+    CHECK(p.ch[2].s.zone[0].ctrl[5] == param_choice_value(sid->params[5].choice, 1), "source: ch3 MSRC 90 (PRCH) -> PREV, got %d", p.ch[2].s.zone[0].ctrl[5]);
+    CHECK(p.ch[3].s.zone[0].ctrl[5] == 20 && param_choice_index(sid->params[5].choice, 20) == 0, "source: MFRQ stays OWN");
+    CHECK(p.ch[4].s.zone[0].ctrl[4] == 20 && param_choice_index(wv->params[4].choice, 20) == 0, "source: OFF stays");
+    CHECK(p.ch[7].s.zone[0].ctrl[5] == param_choice_value(sid->params[5].choice, 1), "source: ch8 MSRC 64 -> PREV, got %d", p.ch[7].s.zone[0].ctrl[5]);
+    CHECK(param_choice_index(sid->params[5].choice, p.ch[5].s.zone[0].ctrl[5]) == 0, "source: MSRC 60 (MFRQ) -> OWN, got %d", p.ch[5].s.zone[0].ctrl[5]);
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    CHECK(w > 0, "source: write");
+    if (w > 0) {
+        out[w] = 0;
+        CHECK(strstr(out, "    MachineSources : 1\n"), "source: marker written\n%s", out);
+        CHECK(yml_parse(out, (size_t)w, &q, KEEP) == YML_OK && !memcmp(&p, &q, sizeof(p)), "source: reparse is the same");
+    }
+    CHECK(yml_parse(fresh, sizeof(fresh) - 1, &p, KEEP) == YML_OK && p.ch[0].s.zone[0].ctrl[4] == 100 && p.ch[2].s.zone[0].ctrl[5] == 90,
+          "source: marked file is taken as is");
+    CHECK(param_choice_index(wv->params[4].choice, 100) == 2 + 2 && param_choice_index(sid->params[5].choice, 90) == 2 + 3,
+          "source: 100 is CH3, 90 is CH4");
+}
+
+/* The same on machine zones: MZone<n>SYNC/MSRC migrate per zone, MachineSources marks the channel. */
+static void test_source_zones(void)
+{
+    static const char old[] =
+        "Preset 1 :\n  Channel 3 :\n    MZones : SMM\n    MZone2Source : SID-6581\n    MZone2MSRC : 90\n"
+        "    MZone3Source : DP-WAVE\n    MZone3SYNC : 100\n    Zone 1 :\n      Sample : a.wav\n"
+        "  Channel 1 :\n    MZones : MM\n    MZone1Source : SID-6581\n    MZone1MSRC : 20\n"
+        "    MZone2Source : SID-6581\n    MZone2MSRC : 64\n";
+    static const char fresh[] =
+        "Preset 1 :\n  Channel 3 :\n    MZones : SMM\n    MZone2Source : SID-6581\n    MZone2MSRC : 90\n"
+        "    MZone3Source : DP-WAVE\n    MZone3SYNC : 100\n    MachineSources : 1\n    Zone 1 :\n      Sample : a.wav\n";
+    static struct preset p, q;
+    static char out[1 << 16];
+    const struct voice_desc *wv = 0, *sid = 0;
+    const struct zone_cfg *z;
+    int w;
+
+    printf("== source choice in zones\n");
+    for (int i = 1; i < VOICE_COUNT; i++) {
+        if (voices[i] && !strcmp(voices[i]->name, "DP-WAVE")) wv = voices[i];
+        if (voices[i] && !strcmp(voices[i]->name, "SID-6581")) sid = voices[i];
+    }
+    kinit();
+    CHECK(yml_parse(old, sizeof(old) - 1, &p, KEEP) == YML_OK, "zsource: parse old");
+    z = p.ch[2].s.zone;
+    CHECK(!z[0].machine && voices[z[1].machine] == sid && voices[z[2].machine] == wv, "zsource: layout S M M");
+    CHECK(z[1].ctrl[5] == param_choice_value(sid->params[5].choice, 1),
+          "zsource: ch3 zone 2 MSRC 90 -> PREV, got %d", z[1].ctrl[5]);
+    CHECK(z[2].ctrl[4] == param_choice_value(wv->params[4].choice, wv->params[4].src_first + 1),
+          "zsource: ch3 zone 3 SYNC -> CH2, got %d", z[2].ctrl[4]);
+    CHECK(p.ch[0].s.zone[0].ctrl[5] == 20, "zsource: MFRQ stays OWN");
+    CHECK(p.ch[0].s.zone[1].ctrl[5] == param_choice_value(sid->params[5].choice, 1),
+          "zsource: ch1 zone 2 MSRC 64 -> PREV, got %d", p.ch[0].s.zone[1].ctrl[5]);
+    p.ch[2].s.zone[0].smp = 1;
+    yml_sample_name = name_abc;
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    yml_sample_name = 0;
+    CHECK(w > 0, "zsource: write");
+    if (w > 0) {
+        out[w] = 0;
+        CHECK(strstr(out, "MZone2MSRC : ") && strstr(out, "    MachineSources : 1\n"), "zsource: zone keys and marker\n%s", out);
+        kinit();
+        CHECK(yml_parse(out, (size_t)w, &q, KEEP) == YML_OK && !memcmp(&p.ch[0], &q.ch[0], sizeof(p.ch[0])) &&
+              q.ch[2].s.zone[1].machine == p.ch[2].s.zone[1].machine && q.ch[2].s.zone[2].machine == p.ch[2].s.zone[2].machine &&
+              !memcmp(q.ch[2].s.zone[1].ctrl, p.ch[2].s.zone[1].ctrl, sizeof(p.ch[2].s.zone[1].ctrl)) &&
+              !memcmp(q.ch[2].s.zone[2].ctrl, p.ch[2].s.zone[2].ctrl, sizeof(p.ch[2].s.zone[2].ctrl)), "zsource: reparse is the same");
+    }
+    kinit();
+    CHECK(yml_parse(fresh, sizeof(fresh) - 1, &p, KEEP) == YML_OK && p.ch[2].s.zone[1].ctrl[5] == 90 &&
+          p.ch[2].s.zone[2].ctrl[4] == 100, "zsource: marked file is taken as is");
+}
+
+/* The source choices through the voice: the channel a control picks reaches DP-WAVE (its sync
+ * period follows that channel's pitch), OWN/OFF ignore the others, and the own channel, a sampler
+ * and a non-pitched machine (INT32_MIN) fall back to SFRQ. */
+static int sync_period(const struct voice_desc *d, unsigned sync, int32_t source)
+{
+    static int16_t table[WAVE_TABLES * WAVE_POINTS];
+    static float cycle[1024], pick[WAVE_POINTS], y[8192];
+    static uint8_t state[1 << 14] __attribute__((aligned(16)));
+    static const unsigned ctl[7] = { 20, 0, 0, 0, 0, 100, 64 };
+    struct wave_set ws = { WS_WAVE, WAVE_SLOTS, 1, table, NULL };
+    const struct wave_voice *w = (const struct wave_voice *)d->ops;
+
+    for (unsigned n = 0; n < WAVE_TABLES; n++) {
+        wave_builtin(n % WAVE_BUILTIN, cycle);
+        for (unsigned i = 0; i < WAVE_POINTS; i++) {
+            pick[i] = cycle[wave_pick(i, 1024)];
+        }
+        wave_to_table(pick, table + n * WAVE_POINTS);
+    }
+    w->p.v.init(state);
+    w->set_waves(state, &ws);
+    w->p.set_pitch(state, 0);
+    w->p.set_source(state, source);
+    for (unsigned i = 0; i < 7; i++) {
+        w->p.v.set_control(state, i, i == 4 ? sync : ctl[i]);
+    }
+    w->p.v.render(state, y, 8192);
+    for (int k = 1; k <= 120; k++) {
+        float err = 0, peak = 0;
+
+        for (int t = 4096; t < 8192 - 16 * k; t++) {
+            err = fmaxf(err, fabsf(y[t] - y[t + 16 * k]));
+            peak = fmaxf(peak, fabsf(y[t]));
+        }
+        if (err < 1e-3f * peak) {
+            return 16 * k;
+        }
+    }
+    return 0;
+}
+
+static void test_source_voice(void)
+{
+    const struct voice_desc *d = 0;
+    const struct param_choice *cc;
+    int32_t cents[8], none[8];
+    const int own = 3;
+    int first;
+
+    printf("== source voice\n");
+    for (int i = 0; i < VOICE_COUNT; i++) {
+        d = voices[i] && !strcmp(voices[i]->name, "DP-WAVE") ? voices[i] : d;
+    }
+    CHECK(d != 0, "source voice: DP-WAVE");
+    if (!d) {
+        return;
+    }
+    first = d->params[voice_source_ctl(d)].src_first;
+    cc = d->params[voice_source_ctl(d)].choice;
+    for (int i = 0; i < 8; i++) {
+        cents[i] = -1200 + 300 * i;
+        none[i] = INT32_MIN;
+    }
+    int base = sync_period(d, param_choice_value(cc, 1), INT32_MIN);
+    CHECK(base > 0, "source voice: OWN period %d", base);
+    for (int ctl = 0; ctl < 128; ctl++) {
+        int idx = param_choice_index(cc, ctl), ch = idx - first;
+        int32_t oct = voice_source(d, (unsigned)ctl, own, cents);
+        int want;
+
+        CHECK((idx >= (int)first && ch != own) == (oct != INT32_MIN), "source voice: ctl %d idx %d reach %d", ctl, idx, oct != INT32_MIN);
+        CHECK(voice_source(d, (unsigned)ctl, own, none) == INT32_MIN, "source voice: ctl %d with no pitched channel", ctl);
+        if (oct != INT32_MIN) {
+            CHECK(fabs(oct * 1200.0 / 65536 - cents[ch]) <= 0.1, "source voice: ch %d pitch %.3f cents", ch, oct * 1200.0 / 65536);
+        }
+        if (ctl % 4) {
+            continue;
+        }
+        want = idx == 0 ? -1 : oct == INT32_MIN ? base : 16 * (int)(5512.5 / (261.6256 * pow(2.0, cents[ch] / 1200.0)));
+        if (want >= 0) {
+            int got = sync_period(d, (unsigned)ctl, oct);
+
+            CHECK(got == want, "source voice: ctl %d (CH%d) period %d, want %d", ctl, ch + 1, got, want);
+        }
+    }
+    CHECK(sync_period(d, 0, voice_source(d, 0, own, cents)) == sync_period(d, 0, INT32_MIN), "source voice: OFF ignores sources");
+    CHECK(sync_period(d, 20, 65536) != base, "source voice: (control) a source does change the period");
+}
+
+/* SID-6581's MSRC = PREV is the pitch of the note before (a voice's first note: its own). Checked
+ * against OWN with MFRQ set to that pitch before each note: the output must be identical, whether
+ * the trigger lands inside a block (replayed) or on its edge (not noise: its seed is per voice).
+ * 2026.4.0's PRCH did the same. */
+static void test_sid_prev(void)
+{
+    static const int notes[] = { 48, 32, 40, 28, 44, 44, 24 };
+    const struct voice_desc *d = 0;
+    const struct pitched_voice *pv;
+    const mdkit_voice *v;
+    int bad = 0, runs = 0;
+
+    printf("== SID PREV\n");
+    for (int i = 0; i < VOICE_COUNT; i++) {
+        d = voices[i] && !strcmp(voices[i]->name, "SID-6581") ? voices[i] : d;
+    }
+    CHECK(d != 0, "sid prev: SID-6581");
+    if (!d) {
+        return;
+    }
+    pv = (const struct pitched_voice *)d->ops;
+    v = &pv->v;
+    for (int aligned = 0; aligned < 2; aligned++) {
+        for (int mod = 0; mod < 128; mod += 40) {
+            for (int wave = 0; wave < 100; wave += 38) {
+                void *a = calloc(1, v->state_bytes), *b = calloc(1, v->state_bytes);
+
+                v->init(a);
+                v->init(b);
+                for (int k = 0; k < 2; k++) {
+                    void *x = k ? b : a;
+
+                    v->set_control(x, 0, 40);
+                    v->set_control(x, 3, (unsigned)wave);
+                    v->set_control(x, 4, (unsigned)mod);
+                }
+                v->set_control(a, 5, (unsigned)param_choice_value(d->params[5].choice, 1));
+                v->set_control(b, 5, 0);
+                for (unsigned k = 0; k < sizeof(notes) / sizeof(notes[0]); k++) {
+                    int32_t oct = (int32_t)(((int64_t)(notes[k] * 16909320) * 260096) >> 31) - 65536;
+
+                    v->set_control(b, 6, (unsigned)notes[k ? k - 1 : 0]);
+                    pv->set_pitch(a, oct);
+                    pv->set_pitch(b, oct);
+                    v->trigger(a);
+                    v->trigger(b);
+                    for (unsigned r = 0; r < 12; r++) {
+                        static float oa[512], ob[512];
+                        unsigned n = aligned ? 64 * (1 + r % 3) : 37 + r * 17;
+
+                        v->render(a, oa, n);
+                        v->render(b, ob, n);
+                        runs++;
+                        bad += !!memcmp(oa, ob, n * sizeof(float));
+                    }
+                }
+                free(a);
+                free(b);
+            }
+        }
+    }
+    CHECK(runs > 0 && !bad, "sid prev: %d of %d blocks differ from OWN at the previous note's pitch", bad, runs);
+}
+
 static void test_machine_play(void)
 {
     static const char src[] =
@@ -707,12 +1429,12 @@ static void test_machine_play(void)
     printf("== 4b. machine play mode / envelope\n");
     kinit();
     CHECK(yml_parse(src, sizeof(src) - 1, &p, KEEP) == YML_OK && KEEP->used == 0, "mplay: parse");
-    CHECK(p.ch[0].machine && p.ch[0].s.play_mode == PLAY_ONESHOT && p.ch[0].s.attack == 0, "mplay: default 1-SHOT");
+    CHECK(preset_machine(&p.ch[0]) && p.ch[0].s.play_mode == PLAY_ONESHOT && p.ch[0].s.attack == 0, "mplay: default 1-SHOT");
     CHECK(p.ch[1].s.play_mode == PLAY_GATED && p.ch[1].s.attack == 2000 && p.ch[1].s.release == 500 &&
           p.ch[1].s.aliasing == 100 && p.ch[1].s.mod[SM_ATTACK].src == CV_REL_B &&
           p.ch[1].s.mod[SM_ALIAS].amt == -100, "mplay: gated / env / aliasing");
     CHECK(p.ch[2].s.play_mode == PLAY_ONESHOT, "mplay: explicit 1-SHOT");
-    CHECK(!p.ch[3].machine && p.ch[3].s.play_mode == PLAY_GATED, "mplay: sample channel default GATED");
+    CHECK(!preset_machine(&p.ch[3]) && p.ch[3].s.play_mode == PLAY_GATED, "mplay: sample channel default GATED");
     w = yml_write(&p, KEEP, 1, out, sizeof(out));
     CHECK(w > 0, "mplay: write");
     if (w > 0) {
@@ -1410,6 +2132,7 @@ static void pair_setup(struct preset *p, int rn)
     preset_init(p);
     p->ch[1].mode = MODE_STEREO;
     for (int c = 0; c < 2; c++) {
+        p->ch[c].s.range = ZR_SPLIT;
         for (int z = 0; z < (c ? rn : 3); z++) {
             struct zone_cfg *zc = &p->ch[c].s.zone[z];
             zc->smp = (uint16_t)(z + 1);
@@ -1455,6 +2178,138 @@ static void pair_roundtrip(const char *what, const struct preset *p)
     CHECK(ok, "%s: pair differs after save/reload", what);
 }
 
+static const char *wave_name(unsigned smp)
+{
+    static const char *const n[] = { "a.wav", "Two Cycles.wav", "c.wav", "d.wav", "e.wav", "pad, warm.wav", " lead.wav" };
+    static char longname[YML_SAMPLE_LEN + 1];
+
+    if (smp >= 100) {
+        snprintf(longname, sizeof(longname), "wave-%03u-%.*s.wav", smp, 33, "0123456789012345678901234567890123456789");
+        return longname;
+    }
+    return smp >= 1 && smp <= 7 ? n[smp - 1] : 0;
+}
+
+/* The Waves key: read from the text (yml_parse drops it), written from the list (wrapped, a name with a
+ * comma quoted), and read back to the same names; the list is never cut short. */
+static void test_waves(void)
+{
+    static const char src[] =
+        "Preset 1 :\n  Name : W\n  Channel 1 :\n    Machine : DP-DDRW\n    Waves : a.wav, Two Cycles.wav\n"
+        "    Waves : c.wav\n  Channel 2 :\n    Waves : d.wav,e.wav ,,  \n    Zone 1 :\n      Waves : zone.wav\n";
+    static struct preset p, q;
+    static struct yml_waves wv;
+    static char out[1 << 16], out2[1 << 20];
+    int w;
+
+    kinit();
+    CHECK(yml_parse(src, sizeof(src) - 1, &p, KEEP) == YML_OK, "waves: parse");
+    yml_sample_name = 0;
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    out[w > 0 ? w : 0] = 0;
+    CHECK(w > 0 && !strstr(out, "a.wav") && !strstr(out, "d.wav"), "waves: not kept as lines");
+    CHECK(yml_parse_waves(src, sizeof(src) - 1, &wv) == 5 && !strcmp(wv.name[0][0], "a.wav") &&
+          !strcmp(wv.name[0][1], "Two Cycles.wav") && !strcmp(wv.name[0][2], "c.wav") && !strcmp(wv.name[1][0], "d.wav") &&
+          !strcmp(wv.name[1][1], "e.wav") && wv.count[0] == 3 && wv.count[1] == 2 && !wv.lost, "waves: names");
+    CHECK(yml_parse_waves(NULL, 0, &wv) == 0 && !wv.count[0], "waves: no text");
+    /* The firmware's hook: names from the list's indices; the key written once, wrapped. */
+    yml_sample_name = wave_name;
+    p.ch[0].nwave_files = 4;
+    p.ch[0].wave_files[0] = 3;
+    p.ch[0].wave_files[1] = 99;
+    p.ch[0].wave_files[2] = 2;
+    p.ch[0].wave_files[3] = 5;
+    p.ch[1].nwave_files = 0;
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    out[w > 0 ? w : 0] = 0;
+    CHECK(w > 0 && strstr(out, "    Waves : c.wav, \"\", Two Cycles.wav, e.wav\n") && !strstr(out, "d.wav") && !strstr(out, "a.wav"),
+          "waves: written from the list, a slot with no name kept as \"\"");
+    CHECK(yml_parse_waves(out, (size_t)w, &wv) == 4 && wv.count[0] == 4 && !wv.name[0][1][0] && !strcmp(wv.name[0][3], "e.wav"),
+          "waves: reparse keeps every slot");
+    /* A comma, or a space at an edge, in a name. */
+    p.ch[0].nwave_files = 4;
+    p.ch[0].wave_files[0] = 6;
+    p.ch[0].wave_files[1] = 1;
+    p.ch[0].wave_files[2] = 7;
+    p.ch[0].wave_files[3] = 2;
+    w = yml_write(&p, KEEP, 1, out, sizeof(out));
+    out[w > 0 ? w : 0] = 0;
+    CHECK(w > 0 && strstr(out, "    Waves : \"pad, warm.wav\", a.wav, \" lead.wav\", Two Cycles.wav\n"), "waves: a comma and an edge space are quoted");
+    CHECK(yml_parse_waves(out, (size_t)w, &wv) == 4 && !strcmp(wv.name[0][0], "pad, warm.wav") && !strcmp(wv.name[0][1], "a.wav") &&
+          !strcmp(wv.name[0][2], " lead.wav") && !strcmp(wv.name[0][3], "Two Cycles.wav"),
+          "waves: comma and edge-space names round trip");
+    /* Every channel at the limit, every name at the longest: nothing is lost, in the kept pool or the list. */
+    memset(&p.ch[0].wave_files, 0, sizeof(p.ch[0].wave_files));
+    for (int c = 0; c < CHANNELS; c++) {
+        p.ch[c].nwave_files = WAVE_FILES_MAX;
+        for (unsigned i = 0; i < WAVE_FILES_MAX; i++) {
+            p.ch[c].wave_files[i] = (uint16_t)(100 + c * WAVE_FILES_MAX + i);
+        }
+    }
+    kinit();
+    w = yml_write(&p, KEEP, 1, out2, sizeof(out2));
+    out2[w > 0 ? w : 0] = 0;
+    {
+        size_t longest = 0, at = 0;
+        for (const char *l = out2; *l; l++) {
+            at = *l == '\n' ? 0 : at + 1;
+            longest = at > longest ? at : longest;
+        }
+        CHECK(w > 0 && longest < 255, "waves: lines stay short (%zu)", longest);
+    }
+    kinit();
+    CHECK(yml_parse(out2, (size_t)w, &q, KEEP) == YML_OK && KEEP->lost == 0 && KEEP->used < 2000, "waves: the kept pool is not used (%u)", KEEP->used);
+    CHECK(yml_parse_waves(out2, (size_t)w, &wv) == CHANNELS * WAVE_FILES_MAX && !wv.lost, "waves: 8 x 64 names read, %d", yml_parse_waves(out2, (size_t)w, &wv));
+    {
+        int same = 1;
+
+        for (int c = 0; c < CHANNELS; c++) {
+            for (unsigned i = 0; i < WAVE_FILES_MAX; i++) {
+                same &= !strcmp(wv.name[c][i], wave_name(100 + c * WAVE_FILES_MAX + i));
+            }
+        }
+        CHECK(same, "waves: 8 x 64 long names read back in order");
+    }
+    /* One more than the limit is refused visibly: counted, not silently cut. */
+    {
+        static char big[1 << 14];
+        size_t n = (size_t)snprintf(big, sizeof(big), "Preset 1 :\n  Channel 1 :\n    Waves :");
+
+        for (int i = 0; i < WAVE_FILES_MAX + 1; i++) {
+            n += (size_t)snprintf(big + n, sizeof(big) - n, "%s f%d.wav", i ? "," : "", i);
+        }
+        n += (size_t)snprintf(big + n, sizeof(big) - n, "\n");
+        CHECK(yml_parse_waves(big, n, &wv) == WAVE_FILES_MAX && wv.lost == 1 && wv.count[0] == WAVE_FILES_MAX, "waves: 65 names: %u lost", wv.lost);
+    }
+    /* A name over 47 characters keeps its slot, cut and counted apart from the 64-name limit; tabs around names are trimmed. */
+    {
+        static char txt[512];
+        char longname[64];
+        size_t n;
+
+        memset(longname, 'x', 60);
+        strcpy(longname + 60, ".w");
+        n = (size_t)snprintf(txt, sizeof(txt), "Preset 1 :\n  Channel 1 :\n    Waves : a.wav, %s,\tb.wav\t, c.wav\n", longname);
+        CHECK(yml_parse_waves(txt, n, &wv) == 4 && wv.count[0] == 4 && wv.cut == 1 && !wv.lost && strlen(wv.name[0][1]) == YML_SAMPLE_LEN &&
+              !strncmp(wv.name[0][1], longname, YML_SAMPLE_LEN) && !strcmp(wv.name[0][2], "b.wav") && !strcmp(wv.name[0][3], "c.wav"),
+              "waves: a long name is cut, not emptied (%u cut), tabs trimmed", wv.cut);
+    }
+    /* Erasing a file empties its entry; the files after it keep their slots. */
+    {
+        struct preset e;
+
+        memset(&e, 0, sizeof(e));
+        e.ch[0].nwave_files = 3;
+        e.ch[0].wave_files[0] = 1;
+        e.ch[0].wave_files[1] = 2;
+        e.ch[0].wave_files[2] = 3;
+        CHECK(preset_drop_sample(&e, 2) == 1 && e.ch[0].nwave_files == 3 && e.ch[0].wave_files[0] == 1 &&
+              !e.ch[0].wave_files[1] && e.ch[0].wave_files[2] == 3, "waves: an erased file keeps its slot");
+    }
+    yml_sample_name = 0;
+    printf("  ok\n");
+}
+
 static void test_zone_pair(void)
 {
     static struct preset p;
@@ -1468,10 +2323,10 @@ static void test_zone_pair(void)
     z.smp = 2;
     z.start = 300;
     CHECK(zones_append(m, &z) == 3, "append index");
-    CHECK(zones_sr_follow(m, r, 3, 0, 3, 1), "append followed");
+    CHECK(zones_sr_follow(m, r, 3, 0, 3, 1u << 3), "append followed");
     CHECK(zones_count(r) == 4 && r->zone[3].smp == 2 && r->zone[3].side == 1 && r->zone[3].start == 300 &&
           r->zone[3].minv == -500, "append: S/R zone 4 copy");
-    CHECK(m->zone[2].minv == -300 && r->zone[2].minv == -200, "append halves own: %d %d", m->zone[2].minv,
+    CHECK(m->zone[2].minv == -300 && r->zone[2].minv == -300, "append takes the master's: %d %d", m->zone[2].minv,
           r->zone[2].minv);
     pair_roundtrip("append", &p);
     /* E4: the S/R has fewer zones: unchanged. */
@@ -1504,6 +2359,7 @@ static void test_zone_pair(void)
     pair_roundtrip("insert", &p);
     /* Insert with all 8 used: the last is lost, the new last is -5 V. */
     preset_init(&p);
+    m->range = ZR_SPLIT;
     for (int k = 0; k < ZONES; k++) {
         m->zone[k].smp = (uint16_t)(k % 5 + 1);
         m->zone[k].minv = (int16_t)(400 - k * 100);
@@ -1515,13 +2371,13 @@ static void test_zone_pair(void)
     /* E8: a new sample on an existing master zone: S/R copies it (positions, MinVoltage). */
     pair_setup(&p, 3);
     m->zone[0].smp = 2;
-    CHECK(zones_sr_follow(m, r, 0, 1, 3, 1) && r->zone[0].smp == 2 && r->zone[0].side == 1 &&
+    CHECK(zones_sr_follow(m, r, 0, 1, 3, 1u) && r->zone[0].smp == 2 && r->zone[0].side == 1 &&
           r->zone[0].start == 100 && r->zone[0].minv == 200, "change stereo");
     m->zone[2].smp = 5;
-    CHECK(zones_sr_follow(m, r, 2, 3, 3, 0) && r->zone[2].smp == 5 && !r->zone[2].side, "change to mono");
+    CHECK(zones_sr_follow(m, r, 2, 1, 3, 0) && r->zone[2].smp == 5 && !r->zone[2].side, "change to mono");
     r->zone[1].smp = 4;
     m->zone[1].smp = 5;
-    CHECK(!zones_sr_follow(m, r, 1, 2, 3, 0) && r->zone[1].smp == 4, "mono: independent S/R zone kept");
+    CHECK(!zones_sr_follow(m, r, 1, 0, 3, 0) && r->zone[1].smp == 4, "mono: independent S/R zone kept");
     pair_roundtrip("change", &p);
     /* Flip keeps the voltage ranges on each side. */
     pair_setup(&p, 3);
@@ -1550,6 +2406,7 @@ static void check_descriptors(void)
                   "voice %s param %u", v->name, i);
         }
         CHECK(!(v->flags & VF_PITCH_IN) || ((const struct pitched_voice *)o)->set_pitch, "voice %s: pitch input", v->name);
+        CHECK(!(v->flags & VF_ENV_IN) || (((const struct pitched_voice *)o)->set_env && (v->flags & VF_PITCH_IN)), "voice %s: envelope input", v->name);
     }
     for (int f = 0; f < FAMILY_COUNT; f++) {
         for (unsigned i = 0; i < families[f].count; i++) {
@@ -1661,7 +2518,7 @@ int main(int argc, char **argv)
             snprintf(path, sizeof(path), "%s/%s", argv[1], e->d_name);
             f = fopen(path, "rb");
             if (f && fread(&p, sizeof(p), 1, f) == 1) {
-                prs += roundtrip(e->d_name, &p);
+                prs += roundtrip(e->d_name, &p, 0);
                 {
                     static char out[1 << 16];
                     int w;
@@ -1681,7 +2538,7 @@ int main(int argc, char **argv)
             char nm[32];
             snprintf(nm, sizeof(nm), "random %d", i);
             random_preset(&p);
-            ok += roundtrip(nm, &p);
+            ok += roundtrip(nm, &p, 1);
         }
         printf("  %d/20000 random presets ok\n", ok);
     }
@@ -1722,9 +2579,16 @@ int main(int argc, char **argv)
     printf("  %ld fuzz runs\n", fuzz_runs);
 
     test_samples();
+    test_zone_sources();
+    test_mzones();
     test_sampler();
     test_pair_keys();
+    test_control_layout();
     test_machine_play();
+    test_source_choice();
+    test_source_zones();
+    test_source_voice();
+    test_sid_prev();
     test_xfade();
     test_tallent();
     test_timelock();
@@ -1737,6 +2601,7 @@ int main(int argc, char **argv)
     test_wav_write();
     test_ops();
     test_zone_pair();
+    test_waves();
     test_ssetup();
 
     printf("\n%s (%d failures)\n", failures ? "FAILED" : "PASS", failures);

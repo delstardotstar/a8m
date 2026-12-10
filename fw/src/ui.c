@@ -17,7 +17,9 @@
 #include "storage.h"
 #include "systime.h"
 #include "version.h"
+#include "wavelist.h"
 #include "yml.h"
+#include "zsel.h"
 #include "voices.h"
 #include "wave.h"
 #include "eq.h"
@@ -34,8 +36,8 @@
 #include <string.h>
 
 enum page {
-    P_HOME, P_CHANNELS, P_MACHINE, P_MACHINE_CV,
-    P_PITCH, P_LEVEL, P_PANMIX, P_MUTATE, P_ENVELOPE, P_PHASE, P_SAMPLER_ONLY, P_ZONES, P_SPOS, P_LPOS,
+    P_HOME, P_CHANNELS,
+    P_PITCH, P_LEVEL, P_PANMIX, P_MUTATE, P_ENVELOPE, P_PHASE, P_SAMPLER_ONLY, P_ZONES, P_ZSETUP, P_WAVES, P_SPOS, P_LPOS,
     P_EQ, P_EQCV, P_FILTER, P_COMP, P_SENDS, P_REVERB, P_DELAY, P_MIXCOMP, P_GRAIN, P_GRAINCV, P_TLOCK,
     P_UTIL, P_CVMON, P_PANEL, P_AUDIO, P_BENCH, P_PREFS, P_INCDEC, P_ABOUT, P_LOAD, P_SAVE,
     P_FNAME, P_FUTIL, P_PROGRESS, P_MEMORY, P_SDCARD, P_IMPORT, P_RSETUP, P_SOFTWARE, P_CAL,
@@ -55,7 +57,7 @@ struct field {
     void (*hold)(int arg);      /* long press on DATA1 */
 };
 
-enum { L_NONE, L_MACHINE, L_CVSRC, L_D2CV, L_VLIST, L_MENU, L_PICK, L_SAMPLE, L_REVERB, L_RVPROG };
+enum { L_NONE, L_SOURCE, L_CVSRC, L_D2CV, L_VLIST, L_MENU, L_PICK, L_SAMPLE, L_REVERB, L_RVPROG };
 
 struct field_ref {
     const struct field *f;
@@ -148,7 +150,7 @@ static void bench_select(int v)
 {
     __asm__ volatile("cpsid i" ::: "memory");
     for (int ch = 0; ch < CHANNELS; ch++) {
-        preset.ch[ch].machine = 0;
+        preset_set_machine(&preset.ch[ch], 0);
     }
     preset_set_machine(&preset.ch[0], v);
     preset.ch[0].pitch = 0;
@@ -185,6 +187,7 @@ static void bench_tick(void)
         bench_measuring = 1;
     } else if (bench_measuring == 1 && t >= BENCH_SETTLE_US + BENCH_WARM_US) {
         engine_status.render_us_max = 0;
+        engine_status.voices_max = 0;
         engine_trigger(0);
         bench_measuring = 2;
     } else if (bench_measuring == 2 && t >= BENCH_SETTLE_US + BENCH_WARM_US + BENCH_MEASURE_US) {
@@ -296,9 +299,12 @@ static void fmt_src(char *o, int src)
     o[2] = 0;
 }
 
+static struct zone_cfg *sel_zone(void);
+static struct mod *dmod(int d);
+
 static const struct param_choice *dest_choice(int d)
 {
-    const struct voice_desc *v = voices[preset.ch[sel].machine];
+    const struct voice_desc *v = voices[sel_zone()->machine];
     int p = d - D_CTRL;
 
     return v && p >= 0 && p < (int)v->nparams ? v->params[p].choice : 0;
@@ -377,8 +383,11 @@ static int get_dest(int d)
 {
     int16_t *b = dest_base(sel, d);
 
-    return b ? *b : preset.ch[sel].ctrl[d - D_CTRL];
+    return b ? *b : sel_zone()->ctrl[d - D_CTRL];
 }
+
+static void zone_set_ctrl(int i, int v);
+static void ctrl_edited(const struct zone_cfg *was);
 
 static void set_dest(int d, int v)
 {
@@ -387,25 +396,40 @@ static void set_dest(int d, int v)
     if (b) {
         *b = (int16_t)v;
     } else {
-        preset.ch[sel].ctrl[d - D_CTRL] = (uint8_t)v;
+        zone_set_ctrl(d - D_CTRL, v);
     }
 }
 
 static const struct field f_dest = { get_dest, set_dest, dest_range, fmt_dest, 0, L_NONE, 0, 0 };
 
-static int get_src(int d) { return preset.ch[sel].mod[d].src; }
-static void set_src(int d, int v) { preset.ch[sel].mod[d].src = (uint8_t)v; }
+static int get_src(int d) { return dmod(d)->src; }
+static void set_src(int d, int v)
+{
+    struct zone_cfg was = *sel_zone();
+
+    dmod(d)->src = (uint8_t)v;
+    if (d >= D_CTRL) {
+        ctrl_edited(&was);
+    }
+}
 static void range_src(int d, int *lo, int *hi) { (void)d; *lo = 0; *hi = CV_SRC_COUNT - 1; }
 static void fmt_src_field(char *o, int v, int d) { (void)d; fmt_src(o, v); }
 static const struct field f_src = { get_src, set_src, range_src, fmt_src_field, 0, L_CVSRC, 0, 0 };
 
-static int get_amt(int d) { return preset.ch[sel].mod[d].amt; }
-static void set_amt(int d, int v) { preset.ch[sel].mod[d].amt = (int16_t)v; }
+static int get_amt(int d) { return dmod(d)->amt; }
+static void set_amt(int d, int v)
+{
+    struct zone_cfg was = *sel_zone();
+
+    dmod(d)->amt = (int16_t)v;
+    if (d >= D_CTRL) {
+        ctrl_edited(&was);
+    }
+}
 static void range_amt(int d, int *lo, int *hi) { (void)d; *lo = -AMT_MAX; *hi = AMT_MAX; }
 static void fmt_amt(char *o, int v, int d) { (void)d; fmt_fixed(o, v, 2, 1, 1); }
 static const struct field f_amt = { get_amt, set_amt, range_amt, fmt_amt, 0, L_NONE, 0, 0 };
 
-static int get_machine(int ch) { return preset.ch[ch].machine; }
 static void set_machine(int ch, int v)
 {
     __asm__ volatile("cpsid i" ::: "memory");
@@ -415,21 +439,7 @@ static void set_machine(int ch, int v)
     }
     __asm__ volatile("cpsie i" ::: "memory");
 }
-static void range_machine(int ch, int *lo, int *hi) { (void)ch; *lo = 0; *hi = VOICE_COUNT - 1; }
-static void fmt_machine(char *o, int v, int ch)
-{
-    const char *n = machine_name(v);
-    int i = 0;
-
-    (void)ch;
-    for (; n[i] && i < 8; i++) {
-        o[i] = n[i];
-    }
-    o[i] = 0;
-}
 static void hold_machine(int ch);
-static const struct field f_machine = { get_machine, set_machine, range_machine, fmt_machine, 0, L_MACHINE, 0,
-                                        hold_machine };
 
 static int get_mix_on(int ch) { return preset.ch[ch].mix_on; }
 static void set_mix_on(int ch, int v) { preset.ch[ch].mix_on = (uint8_t)v; }
@@ -438,7 +448,13 @@ static void fmt_onoff(char *o, int v, int a) { (void)a; memcpy(o, v ? "ON" : "OF
 static const struct field f_mix_on = { get_mix_on, set_mix_on, range_onoff, fmt_onoff, 0, L_VLIST, 0, 0 };
 
 static int get_mode(int ch) { return preset.ch[ch].mode; }
-static void set_mode(int ch, int v) { preset.ch[ch].mode = (uint8_t)v; }
+static void set_mode(int ch, int v)
+{
+    preset.ch[ch].mode = (uint8_t)v;
+    if (v == MODE_STEREO && ch) {
+        preset_copy_setup(&preset.ch[ch].s, &preset.ch[preset_param_channel(ch)].s);
+    }
+}
 static void range_mode(int ch, int *lo, int *hi) { *lo = 0; *hi = ch ? MODE_COUNT - 1 : 0; }
 static void fmt_mode(char *o, int v, int ch)
 {
@@ -594,17 +610,16 @@ static const struct field f_pcv = { get_pcv, set_pcv, range_d2cv, fmt_d2cv, 0, L
 
 /* ---- Sampler channels (machine Off): zones and their samples ---- */
 
-static int is_sampler(int ch) { return !preset.ch[ch].machine; }
+static int is_sampler(int ch) { return !preset_machine(&preset.ch[ch]); }
 
 static uint8_t zsel[CHANNELS];      /* selected zone per channel */
 
-/* The Stereo/Right channel of sampler channel ch, -1 if it has none. */
+/* The Stereo/Right channel of master ch, -1 if it has none. */
 static int pair_of(int ch)
 {
     int r = ch + 1;
 
-    return r < CHANNELS && is_sampler(ch) && is_sampler(r) && preset.ch[r].mode == MODE_STEREO &&
-           preset.ch[ch].mode != MODE_STEREO ? r : -1;
+    return r < CHANNELS && preset.ch[r].mode == MODE_STEREO && preset.ch[ch].mode != MODE_STEREO ? r : -1;
 }
 
 static int zone_count(int ch) { return zones_count(&preset.ch[ch].s); }
@@ -617,6 +632,108 @@ static int cur_zone(void)
 }
 
 static struct zone_cfg *zcfg(int ch, int z) { return &preset.ch[ch].s.zone[z]; }
+
+static int zone_is_sample(int ch, int z) { return z < zone_count(ch) && zcfg(ch, z)->smp; }
+
+static int chan_has_sample(int ch)
+{
+    for (int z = 0; z < zone_count(ch); z++) {
+        if (zcfg(ch, z)->smp) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A channel with no zones is a sampler without a sample yet (stock's pages). */
+static int chan_sampler(int ch) { return !zone_count(ch) || chan_has_sample(ch); }
+
+static int first_sample_zone(int ch)
+{
+    for (int z = 0; z < zone_count(ch); z++) {
+        if (zcfg(ch, z)->smp) {
+            return z;
+        }
+    }
+    return -1;
+}
+
+static int chan_has_machine(int ch)
+{
+    for (int z = 0; z < zone_count(ch); z++) {
+        if (zcfg(ch, z)->machine) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int wave_zone(const struct zone_cfg *z)
+{
+    return voices[z->machine] && (voices[z->machine]->flags & VF_WAVES);
+}
+
+/* A WAVE-family zone plays the channel's list (its own, or a Stereo/Right channel's). */
+static int chan_waves(int ch)
+{
+    return preset_param_channel(ch) == ch && wavelist_slots(ch) != 0;
+}
+
+static int sample_stereo(int smp);
+static int stereo_of(const struct zone_cfg *z) { return sample_stereo(z->smp - 1); }
+
+static unsigned stereo_mask(int ch)
+{
+    unsigned m = 0;
+
+    for (int k = 0; k < zone_count(ch); k++) {
+        m |= (unsigned)stereo_of(zcfg(ch, k)) << k;
+    }
+    return m;
+}
+
+/* The master of a Stereo/Right channel, -1 for any other channel. */
+static int right_master(int ch)
+{
+    int m = preset_param_channel(ch);
+
+    return m != ch ? m : -1;
+}
+
+/* Right zone z is stored and is not a copy of the master's zone. */
+static int right_own(int ch, int z)
+{
+    int m = right_master(ch);
+
+    return m >= 0 && z < zone_count(ch) &&
+           (z >= zone_count(m) || !zone_mirrors(zcfg(ch, z), zcfg(m, z), stereo_of(zcfg(m, z))));
+}
+
+/* The right side's view (rview) of a zone it plays on its own. */
+static int view_right_own(void)
+{
+    int z = cur_zone();
+
+    return rview >= 0 && z < zone_count(sel) && right_own(rview, z);
+}
+
+/* The selected zone of the selected channel plays a machine. */
+static struct zone_cfg *sel_zone(void) { return view_right_own() ? zcfg(rview, cur_zone()) : zcfg(sel, cur_zone()); }
+
+static int sel_machine_zone(void)
+{
+    return zone_count(sel) && sel_zone()->machine;
+}
+
+static int sel_wave_zone(void)
+{
+    return zone_count(sel) && wave_zone(sel_zone());
+}
+
+static struct mod *dmod(int d)
+{
+    return d >= D_CTRL ? &sel_zone()->mod[d - D_CTRL] : &preset.ch[sel].mod[d];
+}
 
 static const struct sample *zone_smp(int ch, int z)
 {
@@ -636,36 +753,59 @@ static uint32_t zone_frames(int ch, int z)
 /* Selecting a zone moves a Zone Lock on that channel along with it. */
 static void zone_select(int ch, int z)
 {
+    if (ch == sel && zsel[ch] != z) {
+        focus_moved();
+    }
     zsel[ch] = (uint8_t)z;
     if (engine_zone_lock[ch]) {
         engine_zone_lock[ch] = (uint8_t)(z + 1);
     }
 }
 
+#define POP_OFF (-6)
+#define POP_DEL (-1)
+
 static void irq_off(void) { __asm__ volatile("cpsid i" ::: "memory"); }
 static void irq_on(void) { __asm__ volatile("cpsie i" ::: "memory"); }
 
 /* Stereo-aware edits (stock 2.0): a zone edit on a channel whose next one
  * is its Stereo/Right side is made there too. */
-enum { ZM_POS = 1, ZM_PITCH = 2, ZM_LEVEL = 4, ZM_MINV = 8 };
+enum { ZM_POS = 1, ZM_PITCH = 2, ZM_LEVEL = 4, ZM_MINV = 8, ZM_CTRL = 16, ZM_SOURCE = 32 };
 
-static void zone_mirror(int ch, int z, int what)
+static void zone_mirror(int ch, int z, int what, const struct zone_cfg *was)
 {
     const struct zone_cfg *a = zcfg(ch, z);
+    int r = pair_of(ch), n = zone_count(ch), rn;
     struct zone_cfg *b;
+    uint32_t f;
 
-    if (ch + 1 >= CHANNELS || preset.ch[ch + 1].mode != MODE_STEREO || !is_sampler(ch + 1) ||
-        !zcfg(ch + 1, z)->smp) {
+    if (r < 0 || z >= (rn = zone_count(r))) {
         return;
     }
-    b = zcfg(ch + 1, z);
-    if (what & ZM_POS) {
-        uint32_t f = irq_save();
+    b = zcfg(r, z);
+    f = irq_save();
+    if (what & (ZM_SOURCE | ZM_CTRL)) {
+        const struct zone_cfg *o = was ? was : a;
+
+        if (zone_mirrors(b, o, stereo_of(o))) {
+            struct zone_cfg c;
+
+            zone_follow(&c, a, stereo_of(a));
+            if (what & ZM_SOURCE) {
+                b->machine = c.machine;
+                b->smp = c.smp;
+                b->side = c.side;
+                b->beats = c.beats;
+            }
+            memcpy(b->ctrl, c.ctrl, sizeof(b->ctrl));
+            memcpy(b->mod, c.mod, sizeof(b->mod));
+        }
+    }
+    if ((what & ZM_POS) && b->smp) {
         b->start = a->start;
         b->end = a->end;
         b->loop_start = a->loop_start;
         b->loop_len = a->loop_len;
-        irq_restore(f);
     }
     if (what & ZM_PITCH) {
         b->pitch = a->pitch;
@@ -673,9 +813,25 @@ static void zone_mirror(int ch, int z, int what)
     if (what & ZM_LEVEL) {
         b->level = a->level;
     }
-    if (what & ZM_MINV) {
+    if ((what & ZM_MINV) && !(z == n - 1 && rn > n) && (!was || b->minv == was->minv)) {
         b->minv = a->minv;
     }
+    irq_restore(f);
+}
+
+static void ctrl_edited(const struct zone_cfg *was)
+{
+    if (!view_right_own()) {
+        zone_mirror(sel, cur_zone(), ZM_CTRL, was);
+    }
+}
+
+static void zone_set_ctrl(int i, int v)
+{
+    struct zone_cfg was = *sel_zone();
+
+    sel_zone()->ctrl[i] = (uint8_t)v;
+    ctrl_edited(&was);
 }
 
 /* Sample and loop points of the selected zone, frames (loop end and length
@@ -779,7 +935,7 @@ static void set_pos(int a, int v)
         z->end = e >= fr ? POS_END : (uint32_t)e;
         play_held_used = 1;
     }
-    zone_mirror(sel, zi, ZM_POS);
+    zone_mirror(sel, zi, ZM_POS, 0);
     irq_on();
 }
 
@@ -840,8 +996,8 @@ static void set_sval(int a, int v)
     switch (a) {
     case SV_PITCH:   c->pitch = (int16_t)v; break;
     case SV_LEVEL:   c->level = (int16_t)v; break;
-    case SV_ZPITCH:  zcfg(sel, cur_zone())->pitch = (int16_t)v; zone_mirror(sel, cur_zone(), ZM_PITCH); break;
-    case SV_ZLEVEL:  zcfg(sel, cur_zone())->level = (int16_t)v; zone_mirror(sel, cur_zone(), ZM_LEVEL); break;
+    case SV_ZPITCH:  zcfg(sel, cur_zone())->pitch = (int16_t)v; zone_mirror(sel, cur_zone(), ZM_PITCH, 0); break;
+    case SV_ZLEVEL:  zcfg(sel, cur_zone())->level = (int16_t)v; zone_mirror(sel, cur_zone(), ZM_LEVEL, 0); break;
     case SV_ATTACK:  c->s.attack = env_time(v); break;
     case SV_RELEASE: c->s.release = env_time(v); break;
     case SV_PMINDEX: c->s.pm_index = (int16_t)v; break;
@@ -856,6 +1012,9 @@ static void range_sval(int a, int *lo, int *hi)
     case SV_PITCH:
     case SV_ZPITCH: *lo = SPITCH_MIN; *hi = SPITCH_MAX; return;
     case SV_LEVEL:
+        *lo = SLEVEL_MIN;
+        *hi = chan_has_machine(sel) ? LEVEL_MAX : SLEVEL_MAX;
+        return;
     case SV_ZLEVEL: *lo = SLEVEL_MIN; *hi = SLEVEL_MAX; return;
     case SV_ATTACK:
     case SV_RELEASE: *lo = 0; *hi = ENV_STEPS; return;
@@ -950,6 +1109,96 @@ static void zone_sel_fix(int ch)
     }
 }
 
+/* The master's MinVoltages on its Stereo/Right side's stored zones. */
+static void pair_sync(int ch)
+{
+    int r = pair_of(ch);
+
+    if (r >= 0) {
+        irq_off();
+        zones_minv_sync(&preset.ch[ch].s, &preset.ch[r].s);
+        irq_on();
+    }
+}
+
+/* Right channel r stores zone_follow copies of its master's zones up to
+ * zone upto (so a zone written there leaves no gap). */
+static void right_fill(int r, int upto)
+{
+    int m = right_master(r);
+
+    if (m >= 0 && upto > zone_count(r)) {
+        int from = zone_count(r);
+
+        irq_off();
+        zones_fill(&preset.ch[m].s, &preset.ch[r].s, upto, stereo_mask(m));
+        zones_minv_fill(&preset.ch[m].s, &preset.ch[r].s, from);
+        irq_on();
+    }
+}
+
+/* The right's own boundaries, to put back after an edit on its zones that
+ * re-spreads or re-syncs the list. */
+struct bkeep {
+    unsigned mask;
+    int16_t v[ZONES];
+};
+
+static void bounds_keep(int r, struct bkeep *k)
+{
+    int m = right_master(r);
+
+    k->mask = 0;
+    for (int z = 0; m >= 0 && z < ZONES; z++) {
+        if (zones_bound_own(&preset.ch[m].s, &preset.ch[r].s, z)) {
+            k->mask |= 1u << z;
+            k->v[z] = preset.ch[r].s.zone[z].minv;
+        }
+    }
+}
+
+static void right_sync(int r, const struct bkeep *k)
+{
+    int m = right_master(r);
+
+    if (m >= 0) {
+        irq_off();
+        zones_minv_sync(&preset.ch[m].s, &preset.ch[r].s);
+        for (int z = 0; z < ZONES; z++) {
+            if ((k->mask >> z & 1) && z < zone_count(m) - 1 && z < zone_count(r)) {
+                preset.ch[r].s.zone[z].minv = k->v[z];
+            }
+        }
+        irq_on();
+    }
+}
+
+/* A master's source change leaves the right side's control offsets
+ * pointing at other parameters. */
+static void pair_clear_ofs(int ch)
+{
+    if (preset.ch[ch].mode == MODE_STEREO) {
+        return;
+    }
+    irq_off();
+    for (int r = ch + 1; r < CHANNELS && preset.ch[r].mode == MODE_STEREO; r++) {
+        memset(preset.ch[r].ofs + PO_CTRL, 0, CONTROLS * sizeof(preset.ch[r].ofs[0]));
+    }
+    irq_on();
+}
+
+/* "- -" on a right channel's own zone: it mirrors the master again, or
+ * goes when the master has no such zone. */
+static void right_unown(int r, int z)
+{
+    int m = right_master(r);
+
+    irq_off();
+    zones_unown(&preset.ch[m].s, &preset.ch[r].s, z, stereo_mask(m));
+    irq_on();
+    zone_sel_fix(r);
+}
+
 /* Zone z of ch goes, and on its Stereo/Right side too (stock 2.0). */
 static void zone_delete(int ch, int z)
 {
@@ -959,12 +1208,19 @@ static void zone_delete(int ch, int z)
     zones_delete(&preset.ch[ch].s, z);
     if (r >= 0) {
         zones_delete(&preset.ch[r].s, z);
+        zones_minv_sync(&preset.ch[ch].s, &preset.ch[r].s);
     }
     irq_on();
     zone_sel_fix(ch);
     if (r >= 0) {
         zone_sel_fix(r);
     }
+}
+
+static void zone_clamp(struct zone_cfg *z)
+{
+    z->pitch = (int16_t)(z->pitch < SPITCH_MIN ? SPITCH_MIN : z->pitch > SPITCH_MAX ? SPITCH_MAX : z->pitch);
+    z->level = (int16_t)(z->level < SLEVEL_MIN ? SLEVEL_MIN : z->level > SLEVEL_MAX ? SLEVEL_MAX : z->level);
 }
 
 /* A new last zone takes the lower half of the range of the zone above. */
@@ -981,6 +1237,10 @@ static void zone_append(int ch, const struct zone_cfg *from, int smp)
     if (z.smp != smp + 1) {
         z.beats = 0;            /* Time Lock's Beats belongs to the sample (Tallent) */
     }
+    if (z.machine) {
+        preset_zone_set_source(&z, 0);
+    }
+    zone_clamp(&z);
     z.smp = (uint16_t)(smp + 1);
     irq_off();
     n = zones_append(&preset.ch[ch].s, &z);
@@ -1026,23 +1286,43 @@ static void zone_put(int ch, int z, int smp, int side, const struct zone_cfg *li
     if (zcfg(ch, z)->smp != smp + 1) {
         zcfg(ch, z)->beats = 0;
     }
+    if (zcfg(ch, z)->machine) {
+        if (!z && PLAY_DEFAULT(zcfg(ch, 0)->machine) != PLAY_DEFAULT(0)) {
+            preset.ch[ch].s.play_mode = PLAY_DEFAULT(0);
+        }
+        preset_zone_set_source(zcfg(ch, z), 0);
+    }
+    zone_clamp(zcfg(ch, z));
     zcfg(ch, z)->smp = (uint16_t)(smp + 1);
     zcfg(ch, z)->side = (uint8_t)side;
     irq_on();
 }
 
-/* After master ch's zone z got a sample (old: its previous samples[]
- * index, -1 for a zone added to its n), its Stereo/Right side follows. */
-static void sr_follow(int ch, int z, int old, int n)
+/* A Stereo/Right keeps its master's setup: after ch changes (mode or whole
+ * channel), the Stereo/Right channels of its pair take it again. */
+static void setup_sync(int ch)
 {
-    int r = pair_of(ch), stereo;
+    int m = preset_param_channel(ch);
+
+    irq_off();
+    for (int c = m + 1; c < CHANNELS && preset.ch[c].mode == MODE_STEREO; c++) {
+        preset_copy_setup(&preset.ch[c].s, &preset.ch[m].s);
+    }
+    irq_on();
+}
+
+/* After master ch's zone z got a new source (was: what it held, 0 for a
+ * zone added to its n), its Stereo/Right side follows. */
+static void sr_follow(int ch, int z, const struct zone_cfg *was, int n)
+{
+    int r = pair_of(ch), mir;
 
     if (r < 0 || z >= zone_count(ch)) {
         return;
     }
-    stereo = sample_stereo(zcfg(ch, z)->smp - 1);
+    mir = was && z < zone_count(r) && zone_mirrors(zcfg(r, z), was, stereo_of(was));
     irq_off();
-    zones_sr_follow(&preset.ch[ch].s, &preset.ch[r].s, z, old + 1, n, stereo);
+    zones_sr_follow(&preset.ch[ch].s, &preset.ch[r].s, z, mir, n, stereo_mask(ch));
     irq_on();
 }
 
@@ -1052,18 +1332,27 @@ static void sr_follow(int ch, int z, int old, int n)
  * makes it that Master's Stereo/Right. */
 static void assign_sample(int ch, int z, int smp, int side)
 {
-    int n = zone_count(ch), old = z < n ? zcfg(ch, z)->smp - 1 : -1, r = ch + 1, l = ch - 1;
+    int n, r = ch + 1, l = ch - 1;
+    struct zone_cfg was = { 0 };
+    struct bkeep keep;
 
     if (samples_valid(smp)) {
         samples_probe(smp);     /* unused WAVs are only names until picked */
     }
+    bounds_keep(ch, &keep);
+    right_fill(ch, z);
+    n = zone_count(ch);
     side = side && sample_stereo(smp);
     z = z > n ? n : z;
+    if (z < n) {
+        was = *zcfg(ch, z);
+    }
     if (side && !n && l >= 0 && is_sampler(l) && preset.ch[l].mode == MODE_MASTER &&
         preset.ch[ch].mode == MODE_MASTER && zone_count(l) && zcfg(l, 0)->smp == smp + 1 && !zcfg(l, 0)->side) {
         irq_off();
         preset.ch[ch].mode = MODE_STEREO;
         irq_on();
+        setup_sync(ch);
         zone_put(ch, 0, smp, 1, zcfg(l, 0));
         return;
     }
@@ -1072,9 +1361,14 @@ static void assign_sample(int ch, int z, int smp, int side)
         irq_off();
         preset.ch[r].mode = MODE_STEREO;
         irq_on();
+        setup_sync(r);
     }
     zone_put(ch, z, smp, side, z == n && n ? zcfg(ch, n - 1) : 0);   /* "++" copies the last zone (stock) */
-    sr_follow(ch, z, old, n);
+    if (z < n && was.machine) {
+        pair_clear_ofs(ch);
+    }
+    sr_follow(ch, z, z < n ? &was : 0, n);
+    right_sync(ch, &keep);
 }
 
 /* Preview: the target's channels are copied first and put back before each
@@ -1181,6 +1475,9 @@ static void aud_poll(void)
 
 /* ZONES/CHANNELS sample field; arg = channel * ZONES + zone. -1 deletes the
  * zone, the "++" row adds one, -3 (Channels page only) is the machine list. */
+/* ZONES: the row to focus once the next draw knows the rows (-1 none). */
+static int zrow_want = -1;
+
 static int get_zsmp(int a)
 {
     const struct zone_cfg *zc = zcfg(a / ZONES, a % ZONES);
@@ -1196,9 +1493,13 @@ static void set_zsmp(int a, int v)
 
     v = SMP_INDEX(v);
     if (v == -1) {
-        zone_delete(ch, z);
+        if (right_master(ch) >= 0) {
+            right_unown(ch, z);
+        } else {
+            zone_delete(ch, z);
+        }
         if (page == P_ZONES) {
-            focus[P_ZONES] = 2 * (z < zone_count(ch) ? z : z ? z - 1 : 0);
+            zrow_want = (z < zone_count(ch) ? z : z ? z - 1 : 0);
         }
     } else if (v >= 0) {
         int append = z >= zone_count(ch);
@@ -1206,13 +1507,14 @@ static void set_zsmp(int a, int v)
         assign_sample(ch, z, v, side);
         storage_sample_demand(v);
         if (append && page == P_ZONES) {
-            focus[P_ZONES] = 2 * z;
+            zrow_want = z;
         }
     }
 }
 static void range_zsmp(int a, int *lo, int *hi)
 {
-    *lo = a % ZONES < zone_count(a / ZONES) ? -1 : 0;
+    (void)a;
+    *lo = 0;
     *hi = samples_count() - 1;
 }
 static void cat_side(char *o, int v)
@@ -1229,7 +1531,7 @@ static void fmt_zsmp(char *o, int v, int a)
         copy_n(o, samples[SMP_INDEX(v)].name, 20);
         cat_side(o, v);
     } else {
-        cat(o, v == -1 ? "- -" : v == -3 ? "../" : "++");
+        cat(o, v == -1 ? "- -" : v == -3 ? "SWITCH..." : "++");
     }
 }
 static void fmt_chsmp(char *o, int v, int a)
@@ -1239,7 +1541,7 @@ static void fmt_chsmp(char *o, int v, int a)
     (void)a;
     o[0] = 0;
     if (v < 0 || !samples_valid(SMP_INDEX(v))) {
-        cat(o, v == -3 ? "../" : v == -1 ? "- -" : "OFF");
+        cat(o, v == -3 ? "SWITCH..." : v == -1 ? "- -" : "OFF");
         return;
     }
     copy_n(o, samples[SMP_INDEX(v)].name, 8);
@@ -1249,41 +1551,388 @@ static void fmt_chsmp(char *o, int v, int a)
     cat_side(o, v);
 }
 static void hold_zsmp(int a);
-static void hold_machine(int ch);
+static void hold_mchan(int a);
+static void act_wcard(int a);
+static void act_wopen(int a);
+static int get_wopen(int a) { (void)a; return preset.ch[preset_param_channel(sel)].nwave_files; }
+static void fmt_wopen(char *o, int v, int a)
+{
+    (void)a;
+    o[0] = 0;
+    cat(o, "WAVES ");
+    if (v) {
+        put_uint(o + 6, (unsigned)v, 1);
+    } else {
+        cat(o, "-");
+    }
+}
+static const struct field f_wopen = { get_wopen, 0, 0, fmt_wopen, act_wopen, L_NONE, 0, 0 };
+static const struct field f_wcard = { 0, 0, 0, 0, act_wcard, L_NONE, 0, 0 };
 static const struct field f_zsmp = { get_zsmp, set_zsmp, range_zsmp, fmt_zsmp, 0, L_SAMPLE, 0, hold_zsmp };
-static const struct field f_chsmp = { get_zsmp, set_zsmp, range_zsmp, fmt_chsmp, 0, L_SAMPLE, 0, hold_machine };
+static const struct field f_chsmp = { get_zsmp, set_zsmp, range_zsmp, fmt_chsmp, 0, L_SAMPLE, 0, hold_mchan };
 
-static int get_zvolt(int z) { return zcfg(sel, z)->minv; }
+/* ---- WAVES page: the selected channel's wave list. A row's field arg is its
+ * entry (the row after the last is "++"); the sample popup lists the folder's
+ * files, "- -" removes the entry. ---- */
+
+static int wl_used(int ch)
+{
+    const struct channel_cfg *c = &preset.ch[ch];
+    unsigned cap = wavelist_slots(ch), used = 0;
+
+    for (unsigned k = 0; k < c->nwave_files && used < cap; k++) {
+        int w;
+
+        wavelist_file(c->wave_files[k], cap - used, &w);
+        used += (unsigned)w;
+    }
+    return (int)used;
+}
+
+static void wl_remove(int ch, int k)
+{
+    struct channel_cfg *c = &preset.ch[ch];
+
+    if (k < 0 || k >= c->nwave_files) {
+        return;
+    }
+    memmove(&c->wave_files[k], &c->wave_files[k + 1], (size_t)(c->nwave_files - k - 1) * sizeof(c->wave_files[0]));
+    c->wave_files[--c->nwave_files] = 0;
+}
+
+/* Puts file smp (samples[] index + 1) at entry k, before the one there; 0 if no room. */
+static int wl_insert(int ch, int k, unsigned smp)
+{
+    struct channel_cfg *c = &preset.ch[ch];
+
+    if (c->nwave_files >= WAVE_FILES_MAX || wl_used(ch) >= (int)wavelist_slots(ch)) {
+        return 0;
+    }
+    k = k < 0 ? 0 : k > c->nwave_files ? c->nwave_files : k;
+    memmove(&c->wave_files[k + 1], &c->wave_files[k], (size_t)(c->nwave_files - k) * sizeof(c->wave_files[0]));
+    c->wave_files[k] = (uint16_t)smp;
+    c->nwave_files++;
+    return 1;
+}
+
+static void wl_move(int ch, int from, int to)
+{
+    uint16_t *w = preset.ch[ch].wave_files, v = w[from];
+
+    for (; from < to; from++) {
+        w[from] = w[from + 1];
+    }
+    for (; from > to; from--) {
+        w[from] = w[from - 1];
+    }
+    w[to] = v;
+}
+
+static int get_wfile(int k)
+{
+    const struct channel_cfg *c = &preset.ch[sel];
+
+    return k < c->nwave_files && c->wave_files[k] ? c->wave_files[k] - 1 : -2;
+}
+static void set_wfile(int k, int v)
+{
+    struct channel_cfg *c = &preset.ch[sel];
+
+    v = SMP_INDEX(v);
+    if (v == -1) {
+        wl_remove(sel, k);
+        focus[P_WAVES] = k < c->nwave_files ? k + 1 : k;
+    } else if (v >= 0 && k < c->nwave_files) {
+        c->wave_files[k] = (uint16_t)(v + 1);
+    } else if (v >= 0 && wl_insert(sel, c->nwave_files, (unsigned)v + 1)) {
+        focus[P_WAVES] = (int)c->nwave_files;
+    } else if (v >= 0) {
+        ui_say("NO SLOTS LEFT");
+    }
+}
+static void range_wfile(int k, int *lo, int *hi)
+{
+    *lo = k < preset.ch[sel].nwave_files ? -1 : 0;
+    *hi = samples_count() - 1;
+}
+static void hold_wfile(int k);
+static void fmt_wfile(char *o, int v, int a)
+{
+    if (v == -3) {
+        o[0] = 0;
+        cat(o, "../");
+        return;
+    }
+    fmt_zsmp(o, v, a);
+}
+static const struct field f_wfile = { get_wfile, set_wfile, range_wfile, fmt_wfile, 0, L_SAMPLE, 0, hold_wfile };
+
+
+/* A Stereo/Right channel's boundaries as it plays them: its own list, else
+ * its master's. */
+static const struct zone_cfg *bounds_of(int ch)
+{
+    int m = right_master(ch);
+
+    return m >= 0 ? zones_bounds(&preset.ch[m].s, &preset.ch[ch].s) : preset.ch[ch].s.zone;
+}
+
+static int bound_count(int ch)
+{
+    int m = right_master(ch), n = zone_count(ch);
+
+    return m >= 0 && zone_count(m) > n ? zone_count(m) : n;
+}
+
+static int get_zvolt(int z) { return bounds_of(sel)[z].minv; }
 static void set_zvolt(int z, int v)
 {
+    int r = pair_of(sel);
+    struct zone_cfg prior;
+
+    if (right_master(sel) >= 0) {
+        right_fill(sel, zone_count(right_master(sel)));
+        irq_off();
+        zcfg(sel, z)->minv = (int16_t)v;
+        irq_on();
+        return;
+    }
+    prior = *zcfg(sel, z);
     zcfg(sel, z)->minv = (int16_t)v;
-    zone_mirror(sel, z, ZM_MINV);
+    preset.ch[sel].s.range = ZR_SPLIT;
+    if (r >= 0) {
+        preset.ch[r].s.range = ZR_SPLIT;
+    }
+    zone_mirror(sel, z, ZM_MINV, &prior);
 }
 /* Between the boundaries above and below (stock). */
 static void range_zvolt(int z, int *lo, int *hi)
 {
-    int n = zone_count(sel);
+    const struct zone_cfg *b = bounds_of(sel);
+    int n = bound_count(sel);
 
-    *hi = z > 0 ? zcfg(sel, z - 1)->minv : 500;
-    *lo = z + 2 < n ? zcfg(sel, z + 1)->minv : -500;
+    *hi = z > 0 ? b[z - 1].minv : 500;
+    *lo = z + 2 < n ? b[z + 1].minv : -500;
 }
 static void fmt_zvolt(char *o, int v, int z) { (void)z; fmt_fixed(o, v, 2, 1, 1); }
 
 /* Equal ranges over -5..+5 V. */
 static void hold_zvolt(int z)
 {
-    int n = zone_count(sel);
+    int n = zone_count(sel), m = right_master(sel);
 
-    (void)z;
+    if (m >= 0) {
+        if (zones_bound_own(&preset.ch[m].s, &preset.ch[sel].s, z)) {
+            irq_off();
+            zcfg(sel, z)->minv = zcfg(m, z)->minv;
+            irq_on();
+            ui_say("BOUNDARY RESET");
+        } else {
+            ui_say(z < zone_count(m) - 1 ? "SAME AS MASTER" : "NO MASTER BOUNDARY");
+        }
+        return;
+    }
     irq_off();
+    preset.ch[sel].s.range = ZR_PM5;
+    zones_spread(&preset.ch[sel].s);
     for (int k = 0; k < n; k++) {
-        zcfg(sel, k)->minv = (int16_t)(k + 1 < n ? 500 - ((k + 1) * 2000 + n) / (2 * n) : -500);
-        zone_mirror(sel, k, ZM_MINV);
+        zone_mirror(sel, k, ZM_MINV, 0);
+    }
+    if (pair_of(sel) >= 0) {
+        preset.ch[pair_of(sel)].s.range = ZR_PM5;
     }
     irq_on();
     ui_say("RANGES EQUALISED");
 }
 static const struct field f_zvolt = { get_zvolt, set_zvolt, range_zvolt, fmt_zvolt, 0, L_NONE, 0, hold_zvolt };
+
+/* The zone source field of ZONES rows (arg = channel * ZONES + zone) and of
+ * CHANNELS' MACHINE column (zone 1). The picker (SOURCE) commits models
+ * through zsrc_commit; samples go through f_zsmp's list. */
+static void chan_set_off(int ch);
+
+static int get_zsrc(int a)
+{
+    int ch = a / ZONES, z = a % ZONES;
+
+    return z < zone_count(ch) ? zcfg(ch, z)->machine : -2;
+}
+
+static void zsrc_commit(int ch, int z, int id)
+{
+    int n, old0 = zcfg(ch, 0)->machine, r = right_master(ch);
+    struct zone_cfg w, was = { 0 };
+    struct bkeep keep;
+
+    if (id <= 0) {
+        return;
+    }
+    bounds_keep(ch, &keep);
+    right_fill(ch, z);
+    n = zone_count(ch);
+    if (z > n) {
+        return;
+    }
+    if (z < n) {
+        w = *zcfg(ch, z);
+        was = w;
+    } else if (n) {
+        w = *zcfg(ch, n - 1);
+    } else {
+        zone_defaults(&w);
+    }
+    zone_clamp(&w);
+    w.smp = 0;
+    w.side = 0;
+    w.beats = 0;
+    preset_zone_set_source(&w, id);
+    irq_off();
+    if (z < n) {
+        *zcfg(ch, z) = w;
+    } else {
+        z = zones_append(&preset.ch[ch].s, &w);
+    }
+    if (z == 0 && r < 0 && PLAY_DEFAULT(old0) != PLAY_DEFAULT(id)) {
+        preset.ch[ch].s.play_mode = PLAY_DEFAULT(id);
+    }
+    irq_on();
+    if (z >= 0) {
+        if (r < 0 && (z >= n || was.machine != id)) {
+            pair_clear_ofs(ch);
+        }
+        sr_follow(ch, z, z < n ? &was : 0, n);
+        right_sync(ch, &keep);
+        zone_select(ch, z);
+        if (page == P_ZONES) {
+            zrow_want = z;
+        }
+    }
+}
+
+static void set_zsrc(int a, int v)
+{
+    if (v == POP_OFF) {
+        chan_set_off(a / ZONES);
+    } else if (v > 0) {
+        zsrc_commit(a / ZONES, a % ZONES, v);
+    }
+}
+static void range_zsrc(int a, int *lo, int *hi) { (void)a; *lo = 0; *hi = VOICE_COUNT - 1; }
+static void fmt_zsrc(char *o, int v, int a)
+{
+    const char *n = machine_name(v);
+    int i = 0;
+
+    (void)a;
+    for (; n[i] && i < 8; i++) {
+        o[i] = n[i];
+    }
+    o[i] = 0;
+}
+static void hold_zsrc(int a);
+static const struct field f_zsrc = { get_zsrc, set_zsrc, range_zsrc, fmt_zsrc, 0, L_SOURCE, 0, hold_zsrc };
+static const struct field f_machine = { get_zsrc, set_zsrc, range_zsrc, fmt_zsrc, 0, L_SOURCE, 0, hold_mchan };
+
+/* ZONE SETUP. Every edit lands on the master and its Stereo/Right channels
+ * alike. */
+static void setup_sync(int ch);
+
+#define ZCHOICE(name, expr, ...) \
+    static const char *const name##_labels[] = { __VA_ARGS__ }; \
+    static int get_##name(int a) { (void)a; return preset.ch[sel].expr; } \
+    static void set_##name(int a, int v) { (void)a; preset.ch[sel].expr = (uint8_t)v; setup_sync(sel); } \
+    static void range_##name(int a, int *lo, int *hi) \
+    { (void)a; *lo = 0; *hi = (int)(sizeof(name##_labels) / sizeof(name##_labels[0])) - 1; } \
+    static void fmt_##name(char *o, int v, int a) { (void)a; o[0] = 0; cat(o, name##_labels[v]); } \
+    static const struct field f_##name = { get_##name, set_##name, range_##name, fmt_##name, 0, L_VLIST, \
+                                           name##_labels, 0 };
+
+ZCHOICE(zhold, s.hold, "NONE", "PITCH", "ALL")
+ZCHOICE(zmix, s.zmix, "ONE", "XFADE", "ALL")
+ZCHOICE(zby, s.rby, "INDEX", "LINEAR")
+static const char *const zrange_labels[] = { "+-5V", "0-5V", "SPLIT" };
+static int get_zrange(int a) { (void)a; return preset.ch[sel].s.range; }
+
+static struct zones_stash zr_stash[CHANNELS];
+static int zr_preset;
+
+static void zr_clear(void)
+{
+    memset(zr_stash, 0, sizeof(zr_stash));
+}
+
+static void set_zrange(int a, int v)
+{
+    int r = pair_of(sel);
+
+    (void)a;
+    if (zr_preset != preset_number) {
+        zr_clear();
+        zr_preset = preset_number;
+    }
+    irq_off();
+    zones_set_range(&preset.ch[sel].s, v, &zr_stash[sel]);
+    if (r >= 0) {
+        zones_set_range(&preset.ch[r].s, v, &zr_stash[r]);
+    }
+    irq_on();
+    setup_sync(sel);
+    pair_sync(sel);
+}
+static void range_zrange(int a, int *lo, int *hi) { (void)a; *lo = 0; *hi = 2; }
+static void fmt_zrange(char *o, int v, int a) { (void)a; o[0] = 0; cat(o, zrange_labels[v]); }
+static const struct field f_zrange = { get_zrange, set_zrange, range_zrange, fmt_zrange, 0, L_VLIST,
+                                       zrange_labels, 0 };
+
+static int get_zwidth(int a) { (void)a; return preset.ch[sel].s.width; }
+static void set_zwidth(int a, int v) { (void)a; preset.ch[sel].s.width = (uint8_t)v; setup_sync(sel); }
+static void range_zwidth(int a, int *lo, int *hi) { (void)a; *lo = 0; *hi = 100; }
+static void fmt_zwidth(char *o, int v, int a)
+{
+    (void)a;
+    put_uint(o, (unsigned)v, 1);
+    cat(o, "%");
+}
+static const struct field f_zwidth = { get_zwidth, set_zwidth, range_zwidth, fmt_zwidth, 0, L_NONE, 0, 0 };
+
+static int get_wsrc(int a) { (void)a; return preset.ch[sel].s.mod[SM_WIDTH].src; }
+static void set_wsrc(int a, int v) { (void)a; preset.ch[sel].s.mod[SM_WIDTH].src = (uint8_t)v; setup_sync(sel); }
+static int get_wamt(int a) { (void)a; return preset.ch[sel].s.mod[SM_WIDTH].amt; }
+static void set_wamt(int a, int v) { (void)a; preset.ch[sel].s.mod[SM_WIDTH].amt = (int16_t)v; setup_sync(sel); }
+static const struct field f_wsrc = { get_wsrc, set_wsrc, range_src, fmt_src_field, 0, L_CVSRC, 0, 0 };
+static const struct field f_wamt = { get_wamt, set_wamt, range_amt1, fmt_amt, 0, L_NONE, 0, 0 };
+
+/* STEP is INDEX or LINEAR; LINEAR's AMOUNT is -10.00 .. +10.00 V in 0.01 V
+ * with no 0. Going back to INDEX keeps the amount for the next LINEAR. */
+static const char *const zstepm_labels[] = { "INDEX", "LINEAR" };
+static int get_zstepm(int a) { (void)a; return preset.ch[sel].s.stepm == ZS_VOLT; }
+static void set_zstepm(int a, int v)
+{
+    struct sampler_cfg *c = &preset.ch[sel].s;
+
+    (void)a;
+    c->stepm = v ? ZS_VOLT : ZS_ZONE;
+    c->step = (int16_t)(c->step ? c->step : 100);
+    setup_sync(sel);
+}
+static void range_zstepm(int a, int *lo, int *hi) { (void)a; *lo = 0; *hi = 1; }
+static void fmt_zstepm(char *o, int v, int a) { (void)a; o[0] = 0; cat(o, zstepm_labels[v]); }
+static const struct field f_zstepm = { get_zstepm, set_zstepm, range_zstepm, fmt_zstepm, 0, L_VLIST, zstepm_labels, 0 };
+
+static int get_zamt(int a) { (void)a; return zsel_amount(preset.ch[sel].s.step, preset.ch[sel].s.step); }
+static void set_zamt(int a, int v)
+{
+    (void)a;
+    preset.ch[sel].s.step = (int16_t)zsel_amount(preset.ch[sel].s.step, v);
+    setup_sync(sel);
+}
+static void range_zamt(int a, int *lo, int *hi) { (void)a; *lo = -ZSEL_AMOUNT_MAX; *hi = ZSEL_AMOUNT_MAX; }
+static void fmt_zamt(char *o, int v, int a) { (void)a; fmt_fixed(o, v, 2, 1, 1); }
+static const struct field f_zamt = { get_zamt, set_zamt, range_zamt, fmt_zamt, 0, L_NONE, 0, 0 };
+
+/* ABOUT scrolls with DATA1 when it is taller than the screen (draw_about
+ * clamps). */
+static int about_top;
 
 static void open_page(int p);
 static void bench_start(int a);
@@ -1319,6 +1968,29 @@ static void say_error(const char *fallback)
 static int load_pick = -1;
 static void folder_menu(void);
 
+static void card_check(void)
+{
+    if (storage_refresh()) {
+        ui_say("CARD MOUNTED");
+        wavelist_card_back();
+    }
+}
+
+/* The front card as it is now, for the start of anything that opens its files:
+ * a pulled card unmounts, an inserted one mounts (and the folder list is read). */
+static int card_ok(void)
+{
+    if (!storage_job_active() && !update_busy()) {
+        int was = storage_card();
+
+        card_check();
+        if (!was && storage_card()) {
+            storage_scan();
+        }
+    }
+    return storage_card();
+}
+
 /* A folder to create just before loading (after the unsaved-changes
  * warning). */
 static char new_name[64];
@@ -1338,6 +2010,7 @@ static void load_folder_now(void)
         name = new_name;
     }
     if (storage_load_folder(name, 0)) {
+        zr_clear();
         copy_n(msg, storage_folder(), 20);
         ui_say(msg);
         open_page(P_HOME);
@@ -1406,9 +2079,10 @@ static const struct field f_save_slot = { get_save_slot, set_save_slot, range_sa
 static void act_save_to(int a)
 {
     char msg[24] = "SAVED TO ";
+    int cut;
 
     (void)a;
-    if (!storage_card()) {
+    if (!card_ok()) {
         ui_say("NO CARD: NOT SAVED");
         return;
     }
@@ -1416,9 +2090,10 @@ static void act_save_to(int a)
         save_armed = 1;
         return;
     }
+    cut = storage_wave_note(preset_number) != 0;
     if (storage_save(save_slot)) {
         put_uint(msg + 9, (unsigned)save_slot, 3);
-        ui_say(msg);
+        ui_say(cut ? "SAVED: WAVES CUT" : msg);
         open_page(P_HOME);
     } else {
         say_error("SAVE FAILED");
@@ -1513,7 +2188,7 @@ static void act_fname_go(int a)
     char name[FNAME_LEN + 1];
 
     (void)a;
-    if (!storage_card()) {
+    if (!card_ok()) {
         ui_say("NO CARD");
         return;
     }
@@ -1584,7 +2259,7 @@ static const struct field f_futil_folder = { 0, 0, 0, 0, act_futil_folder, L_NON
 
 static void act_ufolder(int a)
 {
-    if (!storage_card()) {
+    if (!card_ok()) {
         ui_say("NO CARD");
     } else if (a == 0) {
         fname_open(FN_NEW, "");
@@ -1631,13 +2306,6 @@ static int field(int x, int y, const struct field *f, int arg, int right)
 
 /* ---- Input ---- */
 
-static void card_check(void)
-{
-    if (storage_refresh()) {
-        ui_say("CARD MOUNTED");
-    }
-}
-
 static void imp_cancel_if_browsing(void);
 
 static void open_page(int p)
@@ -1657,8 +2325,12 @@ static void open_page(int p)
     if (p == P_UTIL) {
         card_check();
     }
+    if (p == P_ABOUT) {
+        about_top = 0;
+    }
     if (p == P_SOFTWARE) {
-        update_clear();
+        card_check();
+        update_open();
     }
     if (p == P_SDCARD) {
         storage_scan();
@@ -1759,14 +2431,11 @@ static struct {
     uint32_t moved_at;
     const char *title;
     struct field_ref ref;
-    struct channel_cfg saved;
+    struct channel_cfg saved, saved_r;
     struct pop_item item[POP_MAX];
 } pop;
 static int32_t pop_smp[2 * SAMPLES_MAX];
-/* The channel as it was before SAMPLE was picked in the machine picker:
- * cancelling the sample list puts it back, only a pick commits the switch. */
-static struct channel_cfg pop_origin;
-static int pop_origin_set;
+static int pop_wave(void) { return pop.ref.f == &f_wfile; }
 
 static int pop_v(int i)
 {
@@ -1806,9 +2475,8 @@ static void rv_restore(void);
 static void rv_label(char *s, int v);
 static int rv_has_programs(void);
 
-#define POP_OFF (-6)
 
-static int chan_off(int ch) { return !preset.ch[ch].machine && !zone_count(ch); }
+static int chan_off(int ch) { return !preset_machine(&preset.ch[ch]) && !zone_count(ch); }
 
 /* No machine and no zones. */
 static void chan_set_off(int ch)
@@ -1819,30 +2487,51 @@ static void chan_set_off(int ch)
         zone_defaults(&preset.ch[ch].s.zone[z]);
     }
     irq_on();
-    zsel[ch] = 0;
+    zone_select(ch, 0);
     engine_zone_lock[ch] = 0;
 }
 
-/* Level 1: OFF, SAMPLE (0), the families (1 + family); level 2: "../"
- * (-3), the family's machines. */
-static void mpop_fill(int level, int fam)
+static uint8_t src_lock;
+static int src_top;
+
+/* The source picker. Level 1: OFF (CHANNELS) or "- -" (an existing zone),
+ * SAMPLE (0), the families (1 + family); level 2: SWITCH... (-3), a blank
+ * row (-4), the family's models. fam: the family level 1 lands on. */
+static void spop_fill(int level, int fam)
 {
-    int cur = preset.ch[pop.ref.arg].machine, curfam = cur > 0 ? voices[cur]->family : -1;
+    int ch = pop.ref.arg / ZONES, z = pop.ref.arg % ZONES, exist = z < zone_count(ch);
+    int cur = exist ? zcfg(ch, z)->machine : -2, curfam = cur > 0 ? voices[cur]->family : -1;
 
     pop.n = 0;
     pop.mlevel = level;
     pop.mfam = fam;
     pop.idx = 0;
     if (level == 1) {
-        pop.orig = chan_off(pop.ref.arg) ? POP_OFF : curfam + 1;
-        pop_add(POP_OFF, 0, 0);
+        int want;
+
+        pop.orig = !exist ? -9 : cur > 0 ? curfam + 1 : 0;
+        if (page == P_CHANNELS) {
+            pop_add(POP_OFF, 0, 0);
+            if (!exist) {
+                pop.orig = POP_OFF;
+            }
+        } else if (exist && (right_master(ch) < 0 || right_own(ch, z))) {
+            pop_add(POP_DEL, 0, 0);
+        }
+        want = fam >= 0 ? fam + 1 : pop.orig;
         for (int i = 0; i <= FAMILY_COUNT; i++) {
             pop_add(i, 0, 0);
+            if (i == want) {
+                pop.idx = pop.n - 1;
+            }
         }
-        pop.idx = fam < 0 && pop.orig == POP_OFF ? 0 : fam + 2;
+        if (want < 0) {
+            pop.idx = pop.n - FAMILY_COUNT - 1;
+        }
     } else {
         pop.orig = cur;
         pop_add(-3, 0, 0);
+        pop_add(-4, 0, 0);
         for (int i = 0; i < families[fam].count; i++) {
             pop_add(families[fam].ids[i], 0, 0);
             if (families[fam].ids[i] == cur) {
@@ -1850,7 +2539,7 @@ static void mpop_fill(int level, int fam)
             }
         }
         if (!pop.idx) {
-            pop.idx = 1;
+            pop.idx = 2;
         }
     }
     pop.open = 1;
@@ -1868,14 +2557,30 @@ static void popup_open(const struct field_ref *r)
     pop.title = 0;
     pop_fresh();
     switch (r->f->list) {
-    case L_MACHINE:
-        pop.saved = preset.ch[r->arg];
-        if (cur > 0) {
-            mpop_fill(2, voices[cur]->family);
-        } else {
-            mpop_fill(1, -1);
+    case L_SOURCE: {
+        int ch = r->arg / ZONES, z = r->arg % ZONES;
+
+        pop.saved = preset.ch[ch];
+        if (pair_of(ch) >= 0) {
+            pop.saved_r = preset.ch[pair_of(ch)];
         }
+        src_lock = engine_zone_lock[ch];
+        if (z < zone_count(ch) && !src_top) {
+            if (zcfg(ch, z)->machine) {
+                spop_fill(2, voices[zcfg(ch, z)->machine]->family);
+            } else {
+                struct field_ref sr = { &f_zsmp, r->arg };
+
+                popup_open(&sr);
+            }
+        } else {
+            int last = z && z == zone_count(ch) ? zcfg(ch, z - 1)->machine : 0;
+
+            spop_fill(1, last > 0 ? voices[last]->family : -1);
+        }
+        src_top = 0;
         return;
+    }
     case L_REVERB:
     case L_RVPROG:
         if (r->f->list == L_RVPROG && !rv_has_programs()) {
@@ -1899,11 +2604,10 @@ static void popup_open(const struct field_ref *r)
         pop_cv_grid(1);
         break;
     case L_SAMPLE:
+        pop.mlevel = 0;
         r->f->range(r->arg, &lo, &hi);
-        if (r->f == &f_chsmp) {
-            pop_add(-3, 0, 0);
-        }
-        if (lo < 0) {
+        pop_add(-3, 0, 0);
+        if (pop_wave() && lo < 0) {
             pop_add(-1, 0, 0);
         }
         for (int k = 0; k < samples_sorted_count(); k++) {
@@ -1911,13 +2615,15 @@ static void popup_open(const struct field_ref *r)
 
             if (i <= hi && (samples[i].state != SMP_MISSING || SMP_INDEX(cur) == i)) {
                 pop_smp[pop.nsmp++] = i;
-                if (sample_stereo(i)) {
+                if (sample_stereo(i) && !pop_wave()) {
                     pop_smp[pop.nsmp++] = i | SMP_SIDE_R;
                 }
             }
         }
         pop.n += pop.nsmp;
-        pv_begin(r->arg / ZONES, r->arg % ZONES);
+        if (!pop_wave()) {
+            pv_begin(r->arg / ZONES, r->arg % ZONES);
+        }
         break;
     default:
         r->f->range(r->arg, &lo, &hi);
@@ -1931,6 +2637,9 @@ static void popup_open(const struct field_ref *r)
             pop.idx = i;
         }
     }
+    if (!pop.idx && pop.n > 1 && r->f->list == L_SAMPLE) {
+        pop.idx = 1;
+    }
     if (!pop.n) {
         ui_say("NO SAMPLES");
         return;
@@ -1940,19 +2649,17 @@ static void popup_open(const struct field_ref *r)
 
 static void popup_restore(void)
 {
-    if (pop.ref.f->list == L_MACHINE) {
+    if (pop.ref.f->list == L_SOURCE) {
         __asm__ volatile("cpsid i" ::: "memory");
-        preset.ch[pop.ref.arg] = pop.saved;
+        preset.ch[pop.ref.arg / ZONES] = pop.saved;
+        if (pair_of(pop.ref.arg / ZONES) >= 0) {
+            preset.ch[pair_of(pop.ref.arg / ZONES)] = pop.saved_r;
+        }
         __asm__ volatile("cpsie i" ::: "memory");
     } else if (pop.ref.f->list == L_REVERB || pop.ref.f->list == L_RVPROG) {
         rv_restore();
-    } else if (pop.ref.f->list == L_SAMPLE) {
+    } else if (pop.ref.f->list == L_SAMPLE && !pop_wave()) {
         pv_restore();
-        if (pop_origin_set) {
-            __asm__ volatile("cpsid i" ::: "memory");
-            preset.ch[pop.ref.arg / ZONES] = pop_origin;
-            __asm__ volatile("cpsie i" ::: "memory");
-        }
     }
 }
 
@@ -1966,10 +2673,12 @@ static void popup_preview(void)
         return;
     }
     if (pop.ref.f->list == L_SAMPLE) {
-        pv_step(v);
+        if (!pop_wave()) {
+            pv_step(v);
+        }
         return;
     }
-    if ((pop.ref.f->list != L_MACHINE && pop.ref.f->list != L_REVERB && pop.ref.f->list != L_RVPROG) || pop.mlevel != 2 || v < 0) {
+    if ((pop.ref.f->list != L_SOURCE && pop.ref.f->list != L_REVERB && pop.ref.f->list != L_RVPROG) || pop.mlevel != 2 || v < 0) {
         return;
     }
     if (v == pop.orig) {
@@ -1977,12 +2686,15 @@ static void popup_preview(void)
     } else {
         edit(&pop.ref, v);
     }
-    if (pref_auto_audition && pop.ref.f->list == L_MACHINE) {
+    if (pref_auto_audition && pop.ref.f->list == L_SOURCE) {
         /* The engine holds the trigger until the new voice is prepared. */
-        aud_mask = (uint8_t)(1u << pop.ref.arg);
+        int ch = pop.ref.arg / ZONES;
+
+        engine_zone_lock[ch] = (uint8_t)(pop.ref.arg % ZONES + 1);
+        aud_mask = (uint8_t)(1u << ch);
         aud_until = time_us() + AUDITION_US;
         engine_virtual_buttons = aud_mask;
-        engine_trigger(pop.ref.arg);
+        engine_trigger(ch);
     }
 }
 
@@ -1992,7 +2704,7 @@ static void pop_sides(int from)
 {
     int k = pop.idx - (pop.n - pop.nsmp), v;
 
-    if (pop.ref.f->list != L_SAMPLE || k < 0 || (pop_smp[k] & SMP_SIDE_R)) {
+    if (pop.ref.f->list != L_SAMPLE || pop_wave() || k < 0 || (pop_smp[k] & SMP_SIDE_R)) {
         return;
     }
     v = pop_smp[k];
@@ -2034,8 +2746,9 @@ static void pop_move(int n)
 
 static void popup_close(int pick)
 {
-    int v = pop.n > 0 ? pop_v(pop.idx) : pop.orig, sample = pop.ref.f->list == L_SAMPLE;
+    int v = pop.n > 0 ? pop_v(pop.idx) : pop.orig, sample = pop.ref.f->list == L_SAMPLE, wave = pop_wave();
 
+    sample = sample && !wave;
     pop.open = 0;
     if (pop.n <= 0) {
         pick = 0;
@@ -2043,9 +2756,9 @@ static void popup_close(int pick)
     if (sample) {
         pv_restore();
     }
-    if (!pick || (v == pop.orig && !sample)) {
+    if (!pick || (v == pop.orig && !sample && !wave)) {
         popup_restore();
-    } else if (sample && v >= 0) {
+    } else if ((sample || wave) && v >= 0) {
         if (v != pop.ref.f->get(pop.ref.arg)) {
             pop.ref.f->set(pop.ref.arg, v);
         }
@@ -2054,10 +2767,12 @@ static void popup_close(int pick)
     }
     if (sample) {
         pv_end();
-        pop_origin_set = 0;
-    } else if (pop.ref.f->list == L_MACHINE && aud_mask) {
-        aud_mask = 0;
-        engine_virtual_buttons = 0;
+    } else if (pop.ref.f->list == L_SOURCE) {
+        engine_zone_lock[pop.ref.arg / ZONES] = src_lock;
+        if (aud_mask) {
+            aud_mask = 0;
+            engine_virtual_buttons = 0;
+        }
     }
     fine = 0;
     d2_engaged = 0;
@@ -2071,7 +2786,7 @@ enum { M_SAVE, M_SAVE_ALL, M_SAVE_TO, M_REVERT, M_REVERT_CH, M_ERASE, M_CANCEL, 
        M_RENAME, M_DUP, M_FDELETE, M_COPY_CH, M_IMP_PRESET, M_IMP_CHS, M_IMP_CH, M_SOP_RENAME, M_SOP_ERASE,
        M_IMP_NOW, M_IMP_ADVANCE, M_OP_EXPLODE, M_OP_CHOP, M_OP_BAL, M_OP_FLIP, M_OP_INSERT, M_OP_DELETE,
        M_TR_GO, M_REC_OK, M_REC_ERASE, M_INSTALL, M_CAL_ZERO, M_CAL_GAIN, M_CAL_SAVE, M_CAL_SAVE_EXIT,
-       M_CAL_DISCARD, M_HANG };
+       M_CAL_DISCARD, M_HANG, M_WL_MOVE, M_WL_REMOVE, M_WL_CLEAR, M_WL_FILL_REPLACE, M_WL_FILL_APPEND, M_WL_RELOAD };
 static int cal_menu_input;
 static void cal_do_save(int leave);
 static void rec_keep_pick(int erase);
@@ -2122,14 +2837,14 @@ static void fmt_menu(char *o, int v, int a)
         "COPY CHANNEL", "IMPORT PRESET", "CHANNELS...", "IMPORT CHANNEL", "RENAME SAMPLE", "ERASE SAMPLE",
         "IMPORT", "LOAD AND ADVANCE", "EXPLODE ", "CHOP ", "BALANCE ", "FLIP ", "INSERT", "DELETE", "TRUNCATE",
         "OK", "ERASE", "INSTALL", "0 V CAPTURE", "+-4 V CAPTURE", "SAVE", "SAVE", "DISCARD",
-        "HANG"
+        "HANG", "MOVE", "REMOVE", "CLEAR LIST", "REPLACE LIST", "APPEND TO LIST", "RELOAD WAVES"
     };
     static const char *const bal[] = { "5V", "10V", "KBD", "MAJ" };
 
     (void)a;
     o[0] = 0;
     if (v == menu_armed) {
-        cat(o, v == M_ERASE || v == M_SOP_ERASE || v == M_REC_ERASE ? "ERASE? CLICK AGAIN" : v == M_FDELETE ? "DELETE? CLICK AGAIN" :
+        cat(o, v == M_ERASE || v == M_SOP_ERASE || v == M_REC_ERASE ? "ERASE? CLICK AGAIN" : v == M_FDELETE ? "DELETE? CLICK AGAIN" : v == M_WL_CLEAR ? "CLEAR? CLICK AGAIN" :
                   "REVERT? CLICK AGAIN");
         return;
     }
@@ -2219,11 +2934,33 @@ static void put_channel(int dst, const struct channel_cfg *src, const struct mix
     if (dst == 0) {
         c.mode = MODE_MASTER;
     }
+    struct zone_cfg old[ZONES];
+    int oldn = zone_count(dst);
+
     mix_channel_get(mix, (u32)from, &m);
+    memcpy(old, preset.ch[dst].s.zone, sizeof(old));
     __asm__ volatile("cpsid i" ::: "memory");
     preset.ch[dst] = c;
     __asm__ volatile("cpsie i" ::: "memory");
     mix_channel_put((u32)dst, &m);
+    setup_sync(dst);
+    if (pair_of(dst) >= 0) {
+        int r = pair_of(dst);
+
+        irq_off();
+        for (int z = zone_count(r) - 1; z >= zone_count(dst); z--) {
+            if (z < oldn && zone_mirrors(zcfg(r, z), &old[z], stereo_of(&old[z]))) {
+                zones_delete(&preset.ch[r].s, z);
+            }
+        }
+        irq_on();
+        zone_sel_fix(r);
+        for (int z = 0; z < zone_count(dst); z++) {
+            sr_follow(dst, z, z < oldn ? &old[z] : 0, z < oldn ? oldn : z);
+        }
+        pair_clear_ofs(dst);
+        pair_sync(dst);
+    }
 }
 
 static const char *slot_label(int n);
@@ -2245,14 +2982,14 @@ static void chan_pick_label(char *o, int ch, const struct channel_cfg *c, const 
     o[0] = (char)('1' + ch);
     o[1] = ' ';
     o[2] = 0;
-    for (int z = 0; c && !c->machine && z < ZONES; z++) {
+    for (int z = 0; c && !preset_machine(c) && z < ZONES; z++) {
         const char *n = sample(ch, z);
         if (n[0]) {
             cat(o, n);
             return;
         }
     }
-    cat(o, machine_name(c ? c->machine : 0));
+    cat(o, machine_name(c ? preset_machine(c) : 0));
 }
 
 static const char *copy_sample(int ch, int z)
@@ -2327,12 +3064,19 @@ static void czone_label(char *o, int v)
 
 static void czone_done(int v)
 {
-    struct zone_cfg src = *zcfg(v / ZONES, v % ZONES);
-    int n = zone_count(sel), old = czone_dst < n ? zcfg(sel, czone_dst)->smp - 1 : -1;
+    struct zone_cfg src = *zcfg(v / ZONES, v % ZONES), was = { 0 };
+    struct bkeep keep;
+    int n;
 
+    bounds_keep(sel, &keep);
+    right_fill(sel, czone_dst);
+    n = zone_count(sel);
+    if (czone_dst < n) {
+        was = *zcfg(sel, czone_dst);
+    }
     if (czone_dst >= n) {
         zone_append(sel, &src, src.smp - 1);
-        focus[P_ZONES] = 2 * czone_dst;
+        zrow_want = czone_dst;
     } else {
         src.minv = zcfg(sel, czone_dst)->minv;
         irq_off();
@@ -2340,7 +3084,11 @@ static void czone_done(int v)
         irq_on();
         zone_select(sel, czone_dst);
     }
-    sr_follow(sel, czone_dst < n ? czone_dst : n, old, n);
+    sr_follow(sel, czone_dst < n ? czone_dst : n, czone_dst < n ? &was : 0, n);
+    if (czone_dst >= n || was.machine != src.machine) {
+        pair_clear_ofs(sel);
+    }
+    right_sync(sel, &keep);
     ui_say("ZONE COPIED");
 }
 
@@ -2351,8 +3099,10 @@ static void hold_zsmp(int a)
     czone_dst = z;
     pick_begin("COPY ZONE FROM", czone_label, czone_done, 0);
     for (int ch = 0; ch < CHANNELS; ch++) {
-        for (int k = 0; k < zone_count(ch) && !preset.ch[ch].machine; k++) {
-            pop_add(ch * ZONES + k, 0, 0);
+        for (int k = 0; k < zone_count(ch); k++) {
+            if (zone_is_sample(ch, k)) {
+                pop_add(ch * ZONES + k, 0, 0);
+            }
         }
     }
     if (!pop.n) {
@@ -2392,6 +3142,10 @@ static void sample_rename_open(void)
     copy_n(fn_src, nm, 255);
 }
 
+static void hold_machine(int ch);
+static void hold_mchan(int a) { hold_machine(a / ZONES); }
+static void hold_zsrc(int a) { hold_zsmp(a); }
+
 static void hold_machine(int ch)
 {
     static const int items[] = { M_COPY_CH };
@@ -2401,6 +3155,53 @@ static void hold_machine(int ch)
     cat(menu_title, "CHANNEL ");
     put_uint(menu_title + 8, (unsigned)ch + 1, 1);
     menu_open(menu_title, items, 1);
+}
+
+static void strip_wav(char *s);
+
+/* Long press on a wave list entry (or "++"): move, remove, clear. */
+static int wl_menu_k;
+static struct {
+    int on, k, k0, n, pn, ch;
+    uint16_t save[WAVE_FILES_MAX];
+} wlm;
+/* The preset and channel a wave menu was opened on: a menu, move or copy never lands on another. */
+static struct {
+    int on, pn, ch;
+} wlb;
+
+static void wl_bind(void)
+{
+    wlb.on = 1;
+    wlb.pn = preset_number;
+    wlb.ch = sel;
+}
+
+static int wl_bound(void)
+{
+    return wlb.on && wlb.pn == preset_number && wlb.ch == sel;
+}
+
+static void hold_wfile(int k)
+{
+    static const int items[] = { M_WL_MOVE, M_WL_REMOVE, M_WL_RELOAD, M_WL_CLEAR };
+    const struct channel_cfg *c = &preset.ch[sel];
+    int first = k < c->nwave_files ? (c->nwave_files > 1 ? 0 : 1) : 2;
+
+    if (!c->nwave_files) {
+        ui_say("EMPTY LIST");
+        return;
+    }
+    wl_menu_k = k;
+    wl_bind();
+    menu_title[0] = 0;
+    if (k < c->nwave_files && c->wave_files[k] && samples_valid(c->wave_files[k] - 1)) {
+        copy_n(menu_title, samples[c->wave_files[k] - 1].name, 20);
+        strip_wav(menu_title);
+    } else {
+        cat(menu_title, "WAVE LIST");
+    }
+    menu_open(menu_title, items + first, 4 - first);
 }
 
 /* ---- Channel Ops / Zone Ops (stock 2.0): double-click DATA1 on CHANNELS /
@@ -2472,6 +3273,7 @@ static void balance(int ch, int mode)
     int n = zone_count(ch);
 
     irq_off();
+    preset.ch[ch].s.range = mode == BAL_10V ? ZR_PM5 : mode == BAL_5V ? ZR_0_5 : ZR_SPLIT;
     for (int k = 0; k < n; k++) {
         zcfg(ch, k)->minv = (int16_t)bal_min(mode, k, n);
     }
@@ -2515,6 +3317,10 @@ static void ops_zones(int chop, int n)
     uint32_t b[SLICES_MAX + 1];
     int side[2] = { m, r };
 
+    if (!zone_is_sample(m, ops_z)) {
+        ui_say("SAMPLE ZONE ONLY");
+        return;
+    }
     if (zone_bounds(m, ops_z, n, chop, b) < 0) {
         return;
     }
@@ -2537,8 +3343,15 @@ static void ops_zones(int chop, int n)
             *zcfg(ch, ops_z + k) = z;
         }
         irq_on();
-        balance(ch, ops_val[M_OP_BAL - M_OP_EXPLODE]);
+        if (preset.ch[ch].s.range == ZR_SPLIT) {
+            balance(ch, ops_val[M_OP_BAL - M_OP_EXPLODE]);
+        } else {
+            irq_off();
+            zones_spread(&preset.ch[ch].s);
+            irq_on();
+        }
     }
+    pair_sync(m);
     ui_say(chop ? "CHOPPED" : "EXPLODED");
 }
 
@@ -2584,7 +3397,7 @@ static void ops_channels(int chop, int n)
             }
             put_channel(dst, &c, mix_now(), i ? r : m);
             if (k) {
-                zsel[dst] = 0;
+                zone_select(dst, 0);
                 engine_zone_lock[dst] = 0;
             }
         }
@@ -2601,8 +3414,12 @@ static void ops_open(void)
     ops_zone = page == P_ZONES;
     /* On ZONES a Stereo/Right channel's ops act on it alone (stock). */
     ops_ch = ops_zone ? sel : preset_param_channel(row >= CHANNELS ? sel : row);
-    if (!is_sampler(ops_ch)) {
+    if (!ops_zone && !is_sampler(ops_ch)) {
         ui_say("SAMPLER CHANNEL ONLY");
+        return;
+    }
+    if (ops_zone && right_master(ops_ch) >= 0 && zsel[sel] >= zone_count(ops_ch)) {
+        ui_say("MIRRORED ZONE");
         return;
     }
     if (!zone_count(ops_ch)) {
@@ -2676,32 +3493,53 @@ static void ops_run(int v)
         }
         break;
     case M_OP_BAL:
+        if (right_master(ops_ch) >= 0 && zone_count(ops_ch) <= zone_count(right_master(ops_ch))) {
+            ui_say("MIRRORED ZONE");
+            break;
+        }
         both(ops_ch, balance_arg, mode);
+        pair_sync(ops_ch);
         ui_say("ZONES BALANCED");
         break;
     case M_OP_FLIP:
+        if (pair_of(ops_ch) >= 0) {
+            right_fill(pair_of(ops_ch), ops_z + n);
+        }
         both(ops_ch, zone_flip, n);
+        pair_sync(ops_ch);
         ui_say("ZONES FLIPPED");
         break;
     case M_OP_INSERT:
+        if (right_master(ops_ch) >= 0 && zone_count(ops_ch) <= zone_count(right_master(ops_ch))) {
+            ui_say("MIRRORED ZONE");
+            break;
+        }
         both(ops_ch, zone_insert, 0);
+        pair_sync(ops_ch);
         ui_say("ZONE INSERTED");
         break;
     case M_OP_DELETE:
-        zone_delete(ops_ch, ops_z);
-        focus[P_ZONES] = 2 * (ops_z < zone_count(sel) ? ops_z : ops_z ? ops_z - 1 : 0);
+        if (right_master(ops_ch) < 0) {
+            zone_delete(ops_ch, ops_z);
+        } else if (right_own(ops_ch, ops_z)) {
+            right_unown(ops_ch, ops_z);
+        } else {
+            ui_say("MIRRORED ZONE");
+            break;
+        }
+        zrow_want = (ops_z < zone_count(sel) ? ops_z : ops_z ? ops_z - 1 : 0);
         ui_say("ZONE DELETED");
         break;
     }
 }
 
 enum { PK_DUP, PK_IMPORT, PK_TRUNC };
-enum { IK_BROWSER, IK_CHANNEL, IK_PRESET };
+enum { IK_BROWSER, IK_CHANNEL, IK_PRESET, IK_WAVES };
 static int prog_kind;
 /* The import in progress: what to do with its files when the job ends. */
 static struct {
     int kind, nt, tmp[SAMPLE_PREVIEWS], q[SAMPLE_PREVIEWS], dst, slot;
-    int16_t zq[CHANNELS][ZONES];
+    int16_t zq[CHANNELS][ZONES], wq[CHANNELS][WAVE_FILES_MAX];
 } ic;
 
 /* ---- Truncation: hold SAMPLE START and/or SAMPLE END 2 s on the sample
@@ -2738,7 +3576,7 @@ static void trunc_fire(int mask, int in_place)
     tr.z = cur_zone();
     zc = zcfg(tr.ch, tr.z);
     fr = zone_frames(tr.ch, tr.z);
-    if (!storage_card()) {
+    if (!card_ok()) {
         ui_say("NO CARD");
         return;
     }
@@ -2790,7 +3628,7 @@ static void trunc_buttons(const struct panel *p)
                 trunc_at = now;
                 trunc_shown = 0;
             }
-            if ((page == P_SPOS || page == P_LPOS) && is_sampler(sel)) {
+            if ((page == P_SPOS || page == P_LPOS) && !sel_machine_zone()) {
                 trunc_down |= 1 << b;
                 if (page == P_SPOS) {
                     trunc_defer |= 1 << b;
@@ -2888,6 +3726,10 @@ static struct preset ximp;
 static int x_ch, x_idx;
 static char x_folder[24], x_title[24], x_dir[256];
 static char ximp_names[CHANNELS][ZONES][SAMPLE_NAME_LEN + 1];
+static char ximp_waves[CHANNELS][WAVE_FILES_MAX][SAMPLE_NAME_LEN + 1];
+static uint8_t ximp_nwaves[CHANNELS];
+static const char *ximp_note;
+static unsigned imp_missed;
 
 static void xpreset_label(char *o, int i)
 {
@@ -2917,12 +3759,13 @@ static void imp_menu(int v);
 static void import_channel_go(void);
 static void import_preset_go(int slot);
 
+static void imp_report(const char *done);
 static void ximp_put(int v)
 {
     int slot = v ? v : storage_new_slot();
 
     if (slot && storage_put(slot, &ximp) && storage_select(slot)) {
-        ui_say("PRESET IMPORTED");
+        imp_report("PRESET IMPORTED");
         open_page(P_HOME);
     } else {
         say_error("IMPORT FAILED");
@@ -2981,6 +3824,14 @@ static int xload(int i)
         for (int z = 0; z < ZONES; z++) {
             copy_n(ximp_names[c][z], storage_xsample(c, z), SAMPLE_NAME_LEN);
         }
+        ximp_nwaves[c] = (uint8_t)storage_xwaves(c);
+        for (int k = 0; k < WAVE_FILES_MAX; k++) {
+            copy_n(ximp_waves[c][k], k < ximp_nwaves[c] ? storage_xwave(c, k) : "", SAMPLE_NAME_LEN);
+        }
+    }
+    ximp_note = storage_xwave_note();
+    if (ximp_note) {
+        ui_say(ximp_note);
     }
     x_idx = i;
     xpreset_label(x_title, i);
@@ -3013,7 +3864,7 @@ static void browse_open(int folder_index)
 {
     copy_n(x_folder, storage_folder_name(folder_index), 20);
     copy_n(x_dir, storage_folder_name(folder_index), 255);
-    if (storage_xopen(storage_folder_name(folder_index))) {
+    if (card_ok() && storage_xopen(storage_folder_name(folder_index))) {
         xpreset_pick(0);
     } else {
         ui_say("NO PRESETS");
@@ -3027,6 +3878,7 @@ static int imp_pending;
 static char imp_pending_folder[64];
 static char imp_last[200];
 static int imp_last_set;
+static char imp_last_name[100];
 static void imp_click(int row);
 static void imp_exit(void);
 
@@ -3143,7 +3995,7 @@ static void futil_menu(void)
 static int menu_confirm(int v)
 {
     if (v != M_REVERT && v != M_REVERT_CH && v != M_ERASE && v != M_FDELETE && v != M_SOP_ERASE &&
-        v != M_REC_ERASE) {
+        v != M_REC_ERASE && v != M_WL_CLEAR) {
         return 0;
     }
     if (menu_armed == v || ((v == M_ERASE || v == M_SOP_ERASE) && !storage_card()) ||
@@ -3154,22 +4006,40 @@ static int menu_confirm(int v)
     return 1;
 }
 
+static void wl_menu_do(int v);
+static void wl_browse_open(int k);
+
+static void act_wopen(int a)
+{
+    (void)a;
+    sel = preset_param_channel(sel);
+    open_page(P_WAVES);
+    focus[P_WAVES] = preset.ch[sel].nwave_files ? 1 : 0;
+}
+
+static void act_wcard(int a)
+{
+    (void)a;
+    wl_browse_open(preset.ch[sel].nwave_files);
+}
+
 static void menu_do(int v)
 {
     char msg[24] = "";
-    int n;
+    int n, cut;
 
     if ((v == M_SAVE || v == M_SAVE_ALL || v == M_SAVE_TO || v == M_ERASE || v == M_SAVE_LOAD) &&
-        !storage_card()) {
+        !card_ok()) {
         ui_say("NO CARD: NOT SAVED");
         return;
     }
     switch (v) {
     case M_SAVE:
+        cut = storage_wave_note(preset_number) != 0;
         if (storage_save(preset_number)) {
             cat(msg, "SAVED ");
             put_uint(msg + 6, (unsigned)preset_number, 3);
-            ui_say(msg);
+            ui_say(cut ? "SAVED: WAVES CUT" : msg);
         } else {
             say_error("SAVE FAILED");
         }
@@ -3190,10 +4060,12 @@ static void menu_do(int v)
         break;
     case M_REVERT:
         storage_revert();
+        zr_clear();
         ui_say("PRESET REVERTED");
         break;
     case M_REVERT_CH:
         storage_revert_channel(sel);
+        zr_clear();
         ui_say("CHANNEL REVERTED");
         break;
     case M_ERASE:
@@ -3227,7 +4099,7 @@ static void menu_do(int v)
         copy_start();
         break;
     case M_SOP_RENAME:
-        if (!storage_card()) {
+        if (!card_ok()) {
             ui_say("NO CARD");
         } else {
             sample_rename_open();
@@ -3271,6 +4143,9 @@ static void menu_do(int v)
     case M_CAL_SAVE_EXIT:
         cal_do_save(v == M_CAL_SAVE_EXIT);
         break;
+    case M_WL_MOVE: case M_WL_REMOVE: case M_WL_CLEAR: case M_WL_FILL_REPLACE: case M_WL_FILL_APPEND: case M_WL_RELOAD:
+        wl_menu_do(v);
+        break;
     case M_HANG:
         /* WDT1 resets the module; the next boot says RECOVERED FROM HANG. */
         __asm__ volatile("cpsid i" ::: "memory");
@@ -3311,6 +4186,8 @@ static void menu_do(int v)
 
 static struct {
     int active, committing, from, ch, z, slot, shown;
+    int wave;                   /* browsing for a wave list (from the WAVES page): z is the entry */
+    int add;                    /* wave browsing that adds and stays; otherwise a file replaces entry z */
     char dir[IMP_DIR_LEN];
     struct preset snap;
     uint32_t moved_at;
@@ -3332,30 +4209,49 @@ static int import_target(int from, int *ch, int *z)
         const struct field_ref *r = &fields[focus[P_CHANNELS] < nfields ? focus[P_CHANNELS] : 0];
         if (r->f == &f_chsmp) {
             c = r->arg / ZONES;
-        } else if (r->f == &f_machine || r->f == &f_mode || r->f == &f_xgroup || r->f == &f_mix_on) {
+        } else if (r->f == &f_machine) {
+            c = r->arg / ZONES;
+        } else if (r->f == &f_mode || r->f == &f_xgroup || r->f == &f_mix_on) {
             c = r->arg;
         }
     } else if (from == P_ZONES && drawn_page == P_ZONES && nfields) {
         const struct field_ref *r = &fields[focus[P_ZONES] < nfields ? focus[P_ZONES] : 0];
-        zz = r->f == &f_zsmp ? r->arg % ZONES : cur_zone();
+        zz = r->f == &f_zsrc ? r->arg % ZONES : cur_zone();
+        if (zz >= zone_count(c) || zone_is_sample(c, zz)) {
+            *ch = c;
+            *z = zz;
+            return 1;
+        }
     }
     if (!is_sampler(c)) {
-        return 0;
+        zz = first_sample_zone(c);
+        if (zz < 0) {
+            return 0;
+        }
     }
     *ch = c;
     *z = zz;
     return 1;
 }
 
-static int imp_up(void) { return imp.dir[0] != 0; }
+static int imp_up(void) { return imp.dir[0] != 0 || imp.wave; }
 
-static int imp_rows(void) { return imp_up() + storage_bcount(); }
+static int imp_rows(void) { return imp_up() + imp.wave + storage_bcount(); }
 
-/* The entry of a list row: -1 for "..". */
-static int imp_entry(int row) { return row - imp_up(); }
+/* The entry of a list row: -1 for ".." and, browsing for waves, the "FILL" row after it. */
+static int imp_entry(int row) { return row - imp_up() - imp.wave; }
+static int imp_fill_row(int row) { return imp.wave && row == imp_up(); }
+
+static void imp_remember(void)
+{
+    int e = imp_entry(focus[P_IMPORT]);
+
+    copy_n(imp_last_name, e >= 0 && e < storage_bcount() ? storage_bname(e) : "", (int)sizeof(imp_last_name) - 1);
+}
 
 static void imp_list(const char *select)
 {
+    storage_bnatural(imp.wave);
     if (!storage_bopen(imp.dir)) {
         imp.dir[0] = 0;
         storage_bopen("");
@@ -3365,7 +4261,7 @@ static void imp_list(const char *select)
     d2_ref = d2_now;
     for (int i = 0; select && i < storage_bcount(); i++) {
         if (!strcmp_(storage_bname(i), select)) {
-            focus[P_IMPORT] = i + imp_up();
+            focus[P_IMPORT] = i + imp_up() + imp.wave;
         }
     }
     imp.shown = -2;
@@ -3373,12 +4269,16 @@ static void imp_list(const char *select)
     imp.tap_row = -1;
     copy_n(imp_last, imp.dir, IMP_DIR_LEN - 1);
     imp_last_set = 1;
+    imp_remember();
 }
 
 static void imp_preview_row(int row)
 {
     int e = imp_entry(row), idx = -1;
 
+    if (imp.wave) {
+        return;
+    }
     if (e >= 0 && !storage_bisdir(e)) {
         const char *nm = storage_bname(e);
 
@@ -3412,6 +4312,10 @@ static void imp_cancel(void)
     if (!imp.active) {
         return;
     }
+    if (imp.wave) {
+        imp.active = imp.wave = 0;
+        return;
+    }
     pv_restore();
     if (preset_number == imp.slot) {
         irq_off();
@@ -3440,7 +4344,7 @@ static void imp_exit(void)
 
 static void imp_open(int from, int ch, int z, const char *dir)
 {
-    if (!storage_card() || !storage_folder()[0]) {
+    if (!card_ok() || !storage_folder()[0]) {
         ui_say("NO FOLDER");
         return;
     }
@@ -3451,11 +4355,12 @@ static void imp_open(int from, int ch, int z, const char *dir)
     imp.snap = preset;
     imp.committing = 0;
     imp.down = 0;
+    imp.wave = 0;
     copy_n(imp.dir, dir, IMP_DIR_LEN - 1);
     open_page(P_IMPORT);
     imp.active = 1;
     pv_begin(ch, z);
-    imp_list(0);
+    imp_list(imp_last_set && ieq(dir, imp_last) ? imp_last_name : 0);
 }
 
 static void imp_retarget(int ch, int z)
@@ -3477,11 +4382,14 @@ static void imp_advance(void)
 
     if (imp.from == P_ZONES) {
         z++;
+        while (z < zone_count(ch) && !zone_is_sample(ch, z)) {
+            z++;
+        }
     } else {
         ch += ch + 1 < CHANNELS && preset.ch[ch + 1].mode == MODE_STEREO ? 2 : 1;
-        z = 0;
+        z = ch < CHANNELS && !is_sampler(ch) ? first_sample_zone(ch) : 0;
     }
-    if (z >= ZONES || ch >= CHANNELS || !is_sampler(ch)) {
+    if (z < 0 || z >= ZONES || ch >= CHANNELS || (!is_sampler(ch) && !chan_has_sample(ch))) {
         ui_say("NO MORE TARGETS");
         return;
     }
@@ -3531,7 +4439,7 @@ static void imp_commit(void)
         imp_finish();
         return;
     }
-    if (!storage_import_start()) {
+    if (!card_ok() || !storage_import_start()) {
         say_error("IMPORT FAILED");
         return;
     }
@@ -3559,6 +4467,11 @@ static void imp_swap_done(void)
                     q.ch[c].s.zone[z].smp = (uint16_t)(r + 1);
                 }
             }
+            for (unsigned w = 0; w < q.ch[c].nwave_files; w++) {
+                if (q.ch[c].wave_files[w] == ic.tmp[k] + 1) {
+                    q.ch[c].wave_files[w] = (uint16_t)(r + 1);
+                }
+            }
         }
         storage_sample_demand(r);
     }
@@ -3567,21 +4480,32 @@ static void imp_swap_done(void)
     irq_on();
 }
 
+static void wl_fill_click(void);
+static void wl_browse_file(int e);
+
 static void imp_click(int row)
 {
     int e = imp_entry(row);
 
-    if (e < 0) {
+    if (imp_fill_row(row)) {
+        wl_fill_click();
+    } else if (e < 0) {
         char *sl = (char *)last_slash(imp.dir);
         char from[SAMPLE_NAME_LEN + 1];
 
+        if (imp.wave && !imp.dir[0]) {
+            imp_exit();
+            return;
+        }
         copy_n(from, sl ? sl + 1 : imp.dir, SAMPLE_NAME_LEN);
         if (sl) {
             *sl = 0;
         } else {
             imp.dir[0] = 0;
         }
-        pv_step(-1);
+        if (!imp.wave) {
+            pv_step(-1);
+        }
         imp_list(from);
     } else if (storage_bisdir(e)) {
         size_t n = strlen(imp.dir);
@@ -3594,8 +4518,12 @@ static void imp_click(int row)
             imp.dir[n++] = '/';
         }
         copy_n(imp.dir + n, storage_bname(e), IMP_DIR_LEN - 1 - (int)n);
-        pv_step(-1);
+        if (!imp.wave) {
+            pv_step(-1);
+        }
         imp_list(0);
+    } else if (imp.wave) {
+        wl_browse_file(e);
     } else if (imp.tap_row == row && time_us() - imp.tap_at < DOUBLE_PRESS_US) {
         imp.tap_row = -1;
         if (imp.shown != row) {
@@ -3658,6 +4586,9 @@ static void imp_input(const struct panel *p)
     if (imp.down && (p->held & (1u << BTN_DATA1))) {
         if (!imp.used && now - imp.down_at >= LONG_PRESS_US) {
             imp.used = 1;
+            if (imp.wave) {
+                return;
+            }
             if (pv.cur < 0) {
                 imp.shown = focus[P_IMPORT];
                 imp_preview_row(imp.shown);
@@ -3669,6 +4600,9 @@ static void imp_input(const struct panel *p)
         if (!imp.used && rows) {
             imp_click(focus[P_IMPORT]);
         }
+    }
+    if (imp.active && page == P_IMPORT) {
+        imp_remember();
     }
 }
 
@@ -3682,6 +4616,258 @@ static void imp_menu(int v)
 }
 
 
+/* ---- Wave lists from the card: the same browser, no preview. "FILL" takes
+ * every WAV of the folder (name order) up to the machine's slots, as a
+ * new list or after the old; a file offers REPLACE / INSERT at the entry the
+ * browser was opened on, or ADD at the end. The files are copied into the
+ * folder as the sample import does, then the list is edited. ---- */
+
+enum { WJ_FILL_REPLACE, WJ_FILL_APPEND, WJ_REPLACE, WJ_ADD };
+static struct {
+    int mode, k, ch, pn, n, stay;
+    int16_t q[WAVE_FILES_MAX];
+} wlj;
+
+static void wl_browse_open(int k)
+{
+    if (!card_ok() || !storage_folder()[0]) {
+        ui_say("NO FOLDER");
+        return;
+    }
+    imp.from = P_WAVES;
+    imp.ch = sel;
+    imp.z = k;
+    imp.slot = preset_number;
+    imp.committing = 0;
+    imp.down = 0;
+    imp.add = k >= preset.ch[sel].nwave_files;
+    copy_n(imp.dir, imp_last_set ? imp_last : "", IMP_DIR_LEN - 1);
+    open_page(P_IMPORT);
+    imp.active = 1;
+    imp.wave = 1;
+    imp_list(imp_last_set ? imp_last_name : 0);
+}
+
+static void wl_queue(int mode, int e)
+{
+    int ch = imp.ch, room = (int)wavelist_slots(ch), left = WAVE_FILES_MAX - preset.ch[ch].nwave_files;
+
+    storage_import_clear();
+    wlj.mode = mode;
+    wlj.k = imp.z;
+    wlj.ch = ch;
+    wlj.pn = imp.slot;
+    wlj.n = 0;
+    wlj.stay = mode == WJ_ADD && imp.add;
+    if (mode != WJ_FILL_REPLACE) {
+        room -= wl_used(ch);
+    } else {
+        left = WAVE_FILES_MAX;
+    }
+    if (mode != WJ_REPLACE && (room <= 0 || left <= 0)) {
+        ui_say("NO SLOTS LEFT");
+        return;
+    }
+    if (mode == WJ_FILL_REPLACE || mode == WJ_FILL_APPEND) {
+        unsigned slots = 0;
+
+        for (int i = 0; i < storage_bcount() && (int)slots < room && wlj.n < left; i++) {
+            if (!storage_bisdir(i)) {
+                int q = storage_import_add(imp.dir, storage_bname(i));
+                uint32_t pts, clm;
+                unsigned w = storage_bwav(i, &pts, &clm) ? wavelist_waves(pts, clm, (unsigned)room - slots) : 0;
+
+                if (q >= 0) {
+                    wlj.q[wlj.n++] = (int16_t)q;
+                    slots += w ? w : 1;
+                }
+            }
+        }
+        if (!wlj.n) {
+            ui_say("NO WAVS");
+            return;
+        }
+    } else {
+        int q = storage_import_add(imp.dir, storage_bname(e));
+
+        if (q < 0) {
+            ui_say("TOO MANY FILES");
+            return;
+        }
+        wlj.q[wlj.n++] = (int16_t)q;
+    }
+    if (!card_ok() || !storage_import_start()) {
+        say_error("IMPORT FAILED");
+        return;
+    }
+    imp.committing = 1;
+    ic.kind = IK_WAVES;
+    prog_kind = PK_IMPORT;
+    open_page(P_PROGRESS);
+}
+
+static void wl_fill_click(void)
+{
+    static const int items[] = { M_WL_FILL_REPLACE, M_WL_FILL_APPEND };
+    int n = preset.ch[imp.ch].nwave_files;
+
+    if (!n) {
+        wl_queue(WJ_FILL_REPLACE, 0);
+        return;
+    }
+    wl_bind();
+    menu_title[0] = 0;
+    put_uint(menu_title, (unsigned)n, 1);
+    cat(menu_title, n == 1 ? " FILE IN LIST" : " FILES IN LIST");
+    menu_open(menu_title, items, 2);
+}
+
+static void wl_browse_file(int e)
+{
+    struct channel_cfg *c = &preset.ch[imp.ch];
+    int idx;
+
+    if (!imp.add) {
+        wl_queue(WJ_REPLACE, e);
+        return;
+    }
+    idx = ieq(imp.dir, storage_folder()) ? samples_find(storage_bname(e)) : -1;
+    if (idx < 0) {
+        wl_queue(WJ_ADD, e);
+    } else if (wl_insert(imp.ch, c->nwave_files, (unsigned)idx + 1)) {
+        char msg[16] = "ADDED ";
+
+        put_uint(msg + 6, c->nwave_files, 1);
+        ui_say(msg);
+    } else {
+        ui_say("NO SLOTS LEFT");
+    }
+}
+
+static void wl_menu_do(int v)
+{
+    struct channel_cfg *c = &preset.ch[sel];
+
+    if (!wl_bound()) {
+        wlb.on = 0;
+        return;
+    }
+    switch (v) {
+    case M_WL_MOVE:
+        wlm.on = 1;
+        wlm.pn = preset_number;
+        wlm.ch = sel;
+        wlm.k = wlm.k0 = wl_menu_k;
+        wlm.n = c->nwave_files;
+        memcpy(wlm.save, c->wave_files, sizeof(wlm.save));
+        break;
+    case M_WL_REMOVE:
+        wl_remove(sel, wl_menu_k);
+        focus[P_WAVES] = wl_menu_k < c->nwave_files ? wl_menu_k + 1 : wl_menu_k;
+        ui_say("REMOVED");
+        break;
+    case M_WL_CLEAR:
+        memset(c->wave_files, 0, sizeof(c->wave_files));
+        c->nwave_files = 0;
+        focus[P_WAVES] = 0;
+        ui_say("LIST CLEARED");
+        break;
+    case M_WL_RELOAD:
+        if (!card_ok()) {
+            ui_say("NO CARD");
+        } else if (!c->nwave_files) {
+            ui_say("EMPTY LIST");
+        } else {
+            wavelist_reload(sel);
+            ui_say("RELOADING WAVES");
+        }
+        break;
+    case M_WL_FILL_REPLACE:
+        wl_queue(WJ_FILL_REPLACE, 0);
+        break;
+    case M_WL_FILL_APPEND:
+        wl_queue(WJ_FILL_APPEND, 0);
+        break;
+    }
+}
+
+/* The copy ended (a failed one too, with what did arrive): the files go into the list; a file that
+ * didn't arrive stays as a MISSING entry. */
+static void wl_apply(void)
+{
+    struct channel_cfg *c = &preset.ch[wlj.ch];
+    int r[WAVE_FILES_MAX], arrived = 0, added = 0, lost = 0, full = 0, first = (int)c->nwave_files;
+    char msg[28];
+    int stay = wlj.stay && wlj.pn == preset_number;
+
+    imp.committing = 0;
+    if (!stay) {
+        imp.active = imp.wave = 0;
+    }
+    if (wlj.pn != preset_number) {
+        open_page(P_WAVES);
+        ui_say("PRESET CHANGED");
+        return;
+    }
+    for (int i = 0; i < wlj.n; i++) {
+        r[i] = storage_import_result(wlj.q[i]);
+        arrived += r[i] >= 0;
+    }
+    if (stay) {
+        open_page(P_IMPORT);
+        imp_list(imp_last_name);
+    } else {
+        open_page(P_WAVES);
+    }
+    if (!arrived) {
+        cat(put_uint(msg, (unsigned)wlj.n, 1), wlj.n == 1 ? " FILE NOT COPIED" : " FILES NOT COPIED");
+        ui_say(msg);
+        return;
+    }
+    if (wlj.mode == WJ_FILL_REPLACE) {
+        memset(c->wave_files, 0, sizeof(c->wave_files));
+        c->nwave_files = 0;
+        first = 0;
+    }
+    for (int i = 0; i < wlj.n; i++) {
+        if (r[i] < 0) {
+            lost++;
+            r[i] = samples_ref_missing(storage_import_name(wlj.q[i]));
+            if (r[i] < 0) {
+                continue;
+            }
+        }
+        if (wlj.mode == WJ_REPLACE) {
+            if (wlj.k < c->nwave_files) {
+                c->wave_files[wlj.k] = (uint16_t)(r[i] + 1);
+                first = wlj.k;
+                added++;
+            } else {
+                full++;
+            }
+        } else if (wl_insert(wlj.ch, (int)c->nwave_files, (unsigned)r[i] + 1)) {
+            added++;
+        } else {
+            full++;
+        }
+    }
+    focus[P_WAVES] = first + 1;
+    if (lost) {
+        cat(put_uint(msg, (unsigned)lost, 1), lost == 1 ? " FILE NOT COPIED" : " FILES NOT COPIED");
+        ui_say(msg);
+    } else if (full) {
+        cat(put_uint(msg, (unsigned)full, 1), " LEFT OUT: FULL");
+        ui_say(msg);
+    } else if (stay) {
+        memcpy(msg, "ADDED ", 6);
+        put_uint(msg + 6, c->nwave_files, 1);
+        ui_say(msg);
+    } else {
+        cat(put_uint(msg, (unsigned)added, 1), added == 1 ? " FILE IN LIST" : " FILES IN LIST");
+        ui_say(msg);
+    }
+}
+
 /* Channel and preset import from another folder: the zones' WAVs come along
  * (same rules), then the settings are put in. */
 static int queue_zones(const struct channel_cfg *c, int ch, int16_t *zq)
@@ -3690,12 +4876,47 @@ static int queue_zones(const struct channel_cfg *c, int ch, int16_t *zq)
 
     for (int z = 0; z < ZONES; z++) {
         zq[z] = -1;
-        if (!c->machine && ximp_names[ch][z][0]) {
+        if (!c->s.zone[z].machine && ximp_names[ch][z][0]) {
             zq[z] = (int16_t)storage_import_add(x_dir, ximp_names[ch][z]);
             n += zq[z] >= 0;
+            imp_missed += zq[z] < 0;
         }
     }
     return n;
+}
+
+/* A channel's wave-list files come along the same way, whatever its machine. */
+static int queue_waves(int ch, int16_t *wq)
+{
+    int n = 0;
+
+    for (int k = 0; k < WAVE_FILES_MAX; k++) {
+        wq[k] = -1;
+        if (k < ximp_nwaves[ch] && ximp_waves[ch][k][0]) {
+            wq[k] = (int16_t)storage_import_add(x_dir, ximp_waves[ch][k]);
+            n += wq[k] >= 0;
+            imp_missed += wq[k] < 0;
+        }
+    }
+    return n;
+}
+
+/* The list keeps every slot and name: a file that didn't arrive stays named, so it shows MISSING. */
+static void waves_imported(struct channel_cfg *c, int ch, const int16_t *wq)
+{
+    for (int k = 0; k < WAVE_FILES_MAX; k++) {
+        c->wave_files[k] = 0;
+    }
+    c->nwave_files = ximp_nwaves[ch];
+    for (int k = 0; k < ximp_nwaves[ch]; k++) {
+        int r = wq[k] >= 0 ? storage_import_result(wq[k]) : -1;
+
+        if (r < 0 && ximp_waves[ch][k][0]) {
+            r = samples_ref_missing(ximp_waves[ch][k]);
+            imp_missed += wq[k] >= 0;
+        }
+        c->wave_files[k] = (uint16_t)(r + 1);
+    }
 }
 
 /* The zones whose files arrived, closed up. */
@@ -3704,7 +4925,7 @@ static void zones_imported(struct channel_cfg *c, const int16_t *zq)
     struct zone_cfg keep[ZONES];
     int n = 0;
 
-    if (c->machine) {
+    if (preset_machine(c)) {
         return;
     }
     for (int z = 0; z < ZONES; z++) {
@@ -3724,9 +4945,23 @@ static void zones_imported(struct channel_cfg *c, const int16_t *zq)
     }
 }
 
+static void imp_report(const char *done)
+{
+    if (imp_missed) {
+        char msg[28];
+
+        cat(put_uint(msg, imp_missed, 1), imp_missed == 1 ? " FILE NOT COPIED" : " FILES NOT COPIED");
+        ui_say(msg);
+    } else if (ximp_note) {
+        ui_say(ximp_note);
+    } else {
+        ui_say(done);
+    }
+}
+
 static void import_start_job(int kind)
 {
-    if (!storage_import_start()) {
+    if (!card_ok() || !storage_import_start()) {
         say_error("IMPORT FAILED");
         return;
     }
@@ -3738,13 +4973,15 @@ static void import_start_job(int kind)
 static void import_channel_go(void)
 {
     storage_import_clear();
+    imp_missed = 0;
     ic.dst = sel;
-    if (queue_zones(&ximp.ch[x_ch], x_ch, ic.zq[0])) {
+    if (queue_zones(&ximp.ch[x_ch], x_ch, ic.zq[0]) + queue_waves(x_ch, ic.wq[0])) {
         import_start_job(IK_CHANNEL);
         return;
     }
+    waves_imported(&ximp.ch[x_ch], x_ch, ic.wq[0]);
     put_channel(sel, &ximp.ch[x_ch], mix_of(ximp.mixfx), x_ch);
-    ui_say("CHANNEL IMPORTED");
+    imp_report("CHANNEL IMPORTED");
     open_page(P_HOME);
 }
 
@@ -3753,13 +4990,17 @@ static void import_preset_go(int slot)
     int n = 0;
 
     storage_import_clear();
+    imp_missed = 0;
     ic.slot = slot;
     for (int c = 0; c < CHANNELS; c++) {
-        n += queue_zones(&ximp.ch[c], c, ic.zq[c]);
+        n += queue_zones(&ximp.ch[c], c, ic.zq[c]) + queue_waves(c, ic.wq[c]);
     }
     if (n) {
         import_start_job(IK_PRESET);
         return;
+    }
+    for (int c = 0; c < CHANNELS; c++) {
+        waves_imported(&ximp.ch[c], c, ic.wq[c]);
     }
     ximp_put(slot);
 }
@@ -3767,9 +5008,16 @@ static void import_preset_go(int slot)
 /* The import job ended: finish what asked for it. */
 static void import_job_done(int st)
 {
+    if (st == JOB_FAILED && ic.kind == IK_WAVES) {
+        wl_apply();
+        return;
+    }
     if (st != JOB_DONE) {
         say_error(st == JOB_CANCELLED ? "CANCELLED" : "IMPORT FAILED");
-        if (ic.kind == IK_BROWSER) {
+        if (ic.kind == IK_WAVES) {
+            imp.committing = imp.active = imp.wave = 0;
+            open_page(P_WAVES);
+        } else if (ic.kind == IK_BROWSER) {
             int from = imp.from;
 
             imp.committing = 0;
@@ -3786,18 +5034,23 @@ static void import_job_done(int st)
         imp_finish();
         ui_say("IMPORTED");
         break;
+    case IK_WAVES:
+        wl_apply();
+        break;
     case IK_CHANNEL: {
         struct channel_cfg c = ximp.ch[x_ch];
 
         zones_imported(&c, ic.zq[0]);
+        waves_imported(&c, x_ch, ic.wq[0]);
         put_channel(ic.dst, &c, mix_of(ximp.mixfx), x_ch);
-        ui_say("CHANNEL IMPORTED");
+        imp_report("CHANNEL IMPORTED");
         open_page(P_HOME);
         break;
     }
     case IK_PRESET:
         for (int c = 0; c < CHANNELS; c++) {
             zones_imported(&ximp.ch[c], ic.zq[c]);
+            waves_imported(&ximp.ch[c], c, ic.wq[c]);
         }
         ximp_put(ic.slot);
         break;
@@ -3842,9 +5095,22 @@ static int progress_input(const struct panel *p)
     return 1;
 }
 
-/* LOAD SOFTWARE: while the copy runs any button cancels it; once installed
- * the page shows that for a moment, then the module resets. DATA1 offers
- * the install (FOUND) or looks again. */
+static int about_input(const struct panel *p)
+{
+    if (page != P_ABOUT || !p->data1_steps) {
+        return 0;
+    }
+    about_top += p->data1_steps * GFX_LINE_H;
+    if (about_top < 0) {
+        about_top = 0;
+    }
+    return 1;
+}
+
+/* LOAD SOFTWARE: DATA1 scrolls the app files on the front card (each is
+ * read as it is selected) and clicks to install. While the boot card is
+ * written any button cancels; once installed the page shows that for a
+ * moment, then the module resets. */
 static uint32_t sw_done_at;
 
 static int software_input(const struct panel *p)
@@ -3854,30 +5120,37 @@ static int software_input(const struct panel *p)
     if (page != P_SOFTWARE) {
         return 0;
     }
-    if (update_busy()) {
-        if (p->pressed && st != UPD_SCANNING) {
-            channels_held_used = 1;
-            play_held_used = 1;
-            update_cancel();
-            ui_say("CANCELLED");
-            update_find();
-        }
-        return 1;
-    }
     if (st == UPD_DONE) {
         if (sw_done_at && time_us() - sw_done_at > 1000000u) {
             update_reset();
         }
         return 1;
     }
-    if (pop.open || !(p->pressed & (1u << BTN_DATA1))) {
+    if (update_busy() && st != UPD_SCANNING) {
+        if (p->pressed) {
+            channels_held_used = 1;
+            play_held_used = 1;
+            update_cancel();
+            ui_say("CANCELLED");
+            update_refresh();
+        }
+        return 1;
+    }
+    if (pop.open) {
+        return 0;
+    }
+    if (p->data1_steps) {
+        update_select(update_selected() + p->data1_steps);
+        return 1;
+    }
+    if (!(p->pressed & (1u << BTN_DATA1)) || st == UPD_SCANNING) {
         return 0;
     }
     if (st == UPD_FOUND) {
         install_menu();
     } else {
         card_check();
-        update_find();
+        update_refresh();
     }
     return 1;
 }
@@ -3938,12 +5211,15 @@ static void pitch_snap(const struct field_ref *r, int steps)
 
 static void popup_up(void)
 {
-    if (pop.ref.f->list == L_MACHINE) {
-        mpop_fill(1, pop.mfam);
+    if (pop.ref.f->list == L_SOURCE) {
+        spop_fill(1, pop.mfam);
+    } else if (pop_wave()) {
+        popup_close(0);
     } else {
-        struct field_ref m = { &f_machine, pop.ref.arg / ZONES };
+        struct field_ref m = { &f_zsrc, pop.ref.arg };
 
         popup_close(0);
+        src_top = 1;
         popup_open(&m);
     }
 }
@@ -3984,7 +5260,7 @@ static int popup_input(const struct panel *p)
     }
     if (others == (1u << BTN_LOAD) && !pop.browse && pop_v(0) == -3 &&
         (pop.ref.f->list == L_SAMPLE ||
-         (pop.ref.f->list == L_MACHINE && pop.mlevel == 2))) {
+         (pop.ref.f->list == L_SOURCE && pop.mlevel == 2))) {
         popup_up();
         return 1;
     }
@@ -4027,27 +5303,24 @@ static int popup_input(const struct panel *p)
                 return 1;
             }
         }
-    } else if ((p->pressed & (1u << BTN_DATA1)) && pop.ref.f->list == L_MACHINE) {
-        int v = pop_v(pop.idx);
+    } else if ((p->pressed & (1u << BTN_DATA1)) && pop.ref.f->list == L_SOURCE) {
+        int v = pop_v(pop.idx), a = pop.ref.arg;
 
-        if (pop.mlevel == 1 && v == POP_OFF) {
-            int ch = pop.ref.arg;
+        if (pop.mlevel == 1) {
+            if (v == POP_OFF || v == POP_DEL) {
+                popup_close(0);
+                if (v == POP_OFF) {
+                    chan_set_off(a / ZONES);
+                } else {
+                    set_zsmp(a, -1);
+                }
+            } else if (v > 0) {
+                spop_fill(2, v - 1);
+            } else {
+                struct field_ref s = { &f_zsmp, a };
 
-            popup_close(0);
-            chan_set_off(ch);
-        } else if (pop.mlevel == 1 && v > 0) {
-            mpop_fill(2, v - 1);
-        } else if (pop.mlevel == 1) {
-            struct field_ref s = { &f_chsmp, pop.ref.arg * ZONES };
-
-            struct channel_cfg origin = pop.saved;
-
-            popup_close(0);
-            edit(&(struct field_ref){ &f_machine, s.arg / ZONES }, 0);
-            popup_open(&s);
-            if (pop.open) {
-                pop_origin = origin;
-                pop_origin_set = 1;
+                popup_close(0);
+                popup_open(&s);
             }
         } else if (v == -3) {
             popup_up();
@@ -4109,8 +5382,10 @@ static void browse_load(int slot)
     char msg[24] = "LOADED ";
 
     if (storage_select(slot)) {
+        const char *note = storage_wave_note(slot);
+
         put_uint(msg + 7, (unsigned)slot, 3);
-        ui_say(msg);
+        ui_say(note ? note : msg);
     } else {
         say_error("CAN'T LOAD");
     }
@@ -4307,12 +5582,16 @@ static void place_one(int smp, int ch)
         return;
     }
     keep.mask |= (uint8_t)(3u << ch);
-    if (!is_sampler(ch)) {
-        set_machine(ch, 0);
-    }
     n = zone_count(ch);
     if (rec_setup.zone_empty) {
         z = n < ZONES ? n : ZONES - 1;
+    } else if (!is_sampler(ch)) {
+        z = first_sample_zone(ch);
+        if (z < 0) {
+            set_machine(ch, 0);
+            z = 0;
+            n = zone_count(ch);
+        }
     }
     if (z < n) {
         struct zone_cfg *zc = zcfg(ch, z);
@@ -4325,7 +5604,7 @@ static void place_one(int smp, int ch)
     }
     assign_sample(ch, z, smp, 0);
     z = z < zone_count(ch) ? z : zone_count(ch) - 1;
-    zone_mirror(ch, z, ZM_POS);
+    zone_mirror(ch, z, ZM_POS, 0);
     zone_select(ch, z);
 }
 
@@ -4638,7 +5917,7 @@ static int rview_page(void)
 {
     switch (page) {
     case P_HOME: case P_PITCH: case P_LEVEL: case P_MUTATE: case P_ENVELOPE: case P_PHASE:
-    case P_MACHINE: case P_MACHINE_CV: case P_EQ: case P_EQCV:
+    case P_EQ: case P_EQCV:
         return 1;
     }
     return 0;
@@ -4672,6 +5951,9 @@ static void sr_redirect(void)
     if (rview_page()) {
         rview = sel;
         sel = m;
+        if (zsel[rview] < zone_count(m)) {
+            zsel[m] = zsel[rview];
+        }
         focus_moved();
         return;
     }
@@ -4689,22 +5971,20 @@ static const char *const pos_title[4] = { "SAMPLE START", "SAMPLE END", "LOOP ST
  * the machine pages behind the same buttons. */
 static void page_fix(void)
 {
-    int smp = is_sampler(sel), to = -1, f = 0;
+    int mz = sel_machine_zone(), to = -1, f = 0;
 
-    if (!smp && (page == P_SPOS || page == P_LPOS)) {
+    if (mz && (page == P_SPOS || page == P_LPOS)) {
         sampler_only_title = pos_title[(page == P_SPOS ? 0 : 2) + (focus[page] == 1)];
         to = P_SAMPLER_ONLY;
-    } else if (!smp && page == P_ZONES) {
-        to = P_MACHINE;
-    } else if (smp && page == P_SAMPLER_ONLY) {
+    } else if (page == P_WAVES && !chan_waves(sel)) {
+        to = P_ZONES;
+    } else if (!mz && page == P_SAMPLER_ONLY) {
         for (int b = 0; b < 4; b++) {
             if (sampler_only_title == pos_title[b]) {
                 to = b < 2 ? P_SPOS : P_LPOS;
                 focus[to] = b & 1;
             }
         }
-    } else if (smp && (page == P_MACHINE || page == P_MACHINE_CV)) {
-        to = P_ZONES;
     }
     if (to >= 0) {
         f = focus[to];
@@ -4720,7 +6000,7 @@ static void pos_button(int b)
 {
     int target = b < PF_LSTART ? P_SPOS : P_LPOS, keep = fine && (page == P_SPOS || page == P_LPOS);
 
-    if (!is_sampler(sel)) {
+    if (sel_machine_zone()) {
         sampler_only(pos_title[b]);
         return;
     }
@@ -4741,11 +6021,7 @@ static void pos_button(int b)
  * as it is. */
 static void zones_click(void)
 {
-    if (!is_sampler(sel)) {
-        open_page(page == P_MACHINE ? P_MACHINE_CV : page == P_MACHINE_CV ? P_HOME : P_MACHINE);
-        return;
-    }
-    page_button(P_ZONES);
+    open_page(page == P_ZONES ? P_ZSETUP : page == P_ZSETUP ? P_HOME : P_ZONES);
 }
 
 static void zones_hold(void)
@@ -4802,6 +6078,76 @@ static int cal_input(const struct panel *p)
     return 1;
 }
 
+/* Moving an entry of the wave list: DATA1 carries it, a click drops it, any
+ * other button puts the list back. */
+static void wl_move_cancel(void)
+{
+    static struct preset q;
+
+    if (preset_number == wlm.pn) {
+        memcpy(preset.ch[wlm.ch].wave_files, wlm.save, sizeof(wlm.save));
+        focus[P_WAVES] = wlm.k0 + 1;
+    } else if (storage_peek(wlm.pn)) {
+        q = *storage_peek(wlm.pn);
+        memcpy(q.ch[wlm.ch].wave_files, wlm.save, sizeof(wlm.save));
+        storage_put(wlm.pn, &q);
+    }
+    wlm.on = 0;
+}
+
+/* A preset or channel change ends a move, an open wave menu and a wave browse. */
+static void wl_guard(void)
+{
+    if (wlm.on && (preset_number != wlm.pn || sel != wlm.ch)) {
+        wl_move_cancel();
+    }
+    if (wlb.on && !pop.open) {
+        wlb.on = 0;
+    } else if (wlb.on && !wl_bound()) {
+        pop.open = 0;
+        wlb.on = 0;
+    }
+    if (imp.wave && imp.active && !imp.committing && imp.slot != preset_number) {
+        imp_cancel();
+        open_page(P_WAVES);
+        ui_say("PRESET CHANGED");
+    }
+}
+
+static int wl_move_input(const struct panel *p)
+{
+    uint32_t others = p->pressed & ~((1u << BTN_DATA1) | (0xffu << BTN_CH1));
+
+    if (!wlm.on) {
+        return 0;
+    }
+    if (page != P_WAVES || others || preset_number != wlm.pn || sel != wlm.ch) {
+        int same = preset_number == wlm.pn && sel == wlm.ch;
+
+        wl_move_cancel();
+        channels_held_used = play_held_used = zones_used = 1;
+        return same && page == P_WAVES;
+    }
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        if (p->pressed & (1u << (BTN_CH1 + ch))) {
+            channel_press(p, ch);
+        }
+    }
+    if (p->data1_steps) {
+        int to = wlm.k + p->data1_steps;
+
+        to = to < 0 ? 0 : to >= wlm.n ? wlm.n - 1 : to;
+        wl_move(wlm.ch, wlm.k, to);
+        wlm.k = to;
+        focus[P_WAVES] = to + 1;
+    }
+    if (p->pressed & (1u << BTN_DATA1)) {
+        wlm.on = 0;
+        ui_say("MOVED");
+    }
+    return 1;
+}
+
 /* Pages that use the front card look for it (re)inserted or pulled twice a
  * second: CMD13 when mounted, else a card init (a few ms without a card). */
 static void card_poll(void)
@@ -4810,7 +6156,7 @@ static void card_poll(void)
     int was = storage_card();
 
     if ((page != P_LOAD && page != P_FUTIL && page != P_SAVE && page != P_UTIL && page != P_SOFTWARE &&
-         page != P_SDCARD) ||
+         page != P_SDCARD && page != P_WAVES && !wavelist_waiting()) ||
         pop.open || storage_job_active() || update_busy() || time_us() - at < 500000u) {
         return;
     }
@@ -4826,6 +6172,8 @@ static void card_poll(void)
     }
     if (page == P_LOAD || page == P_FUTIL || page == P_SDCARD) {
         open_page(page);
+    } else if (page == P_SOFTWARE) {
+        update_refresh();
     }
 }
 
@@ -4834,6 +6182,7 @@ static void ui_input_main(const struct panel *p)
     uint32_t pr = p->pressed;
 
     last_panel = p;
+    wavelist_card_hook(card_ok);
     if (p->data1_steps) {
         dc_at = 0;
     }
@@ -4842,7 +6191,8 @@ static void ui_input_main(const struct panel *p)
     aud_poll();
     load_click_poll();
     card_poll();
-    if (progress_input(p) || software_input(p) || cal_input(p) || popup_input(p)) {
+    wl_guard();
+    if (progress_input(p) || software_input(p) || about_input(p) || cal_input(p) || popup_input(p) || wl_move_input(p)) {
         return;
     }
     imp_poll();
@@ -4866,7 +6216,7 @@ static void ui_input_main(const struct panel *p)
             if (p->held & (1u << BTN_ZONES)) {
                 /* ZONES + CHn selects zone n (stock 1.x), from any page. */
                 zones_used = 1;
-                if (is_sampler(sel) && ch < zone_count(sel)) {
+                if (ch < zone_count(sel)) {
                     zone_select(sel, ch);
                     focus[P_ZONES] = 2 * ch;
                 }
@@ -4891,9 +6241,13 @@ static void ui_input_main(const struct panel *p)
                 focus[P_CHANNELS] = ch * XF_ROW_FIELDS;
                 focus_moved();
             }
-            if (page == P_IMPORT && imp.active && ch != imp.ch) {
-                if (is_sampler(ch)) {
-                    imp_retarget(ch, 0);
+            if (page == P_IMPORT && imp.active && imp.wave) {
+                sel = imp.ch;
+            } else if (page == P_IMPORT && imp.active && ch != imp.ch) {
+                int tz = is_sampler(ch) ? 0 : first_sample_zone(ch);
+
+                if (tz >= 0) {
+                    imp_retarget(ch, tz);
                 } else {
                     ui_say("SAMPLER CHANNEL ONLY");
                 }
@@ -4928,7 +6282,9 @@ static void ui_input_main(const struct panel *p)
         int d = lload_down;
 
         lload_down = 0;
-        if (d == 1 && page == P_IMPORT) {
+        if (d == 1 && page == P_IMPORT && imp.wave) {
+            imp_click(0);
+        } else if (d == 1 && page == P_IMPORT) {
             if (last_slash(imp.dir)) {
                 imp_click(0);
             } else {
@@ -4958,7 +6314,7 @@ static void ui_input_main(const struct panel *p)
     if (pr & (1u << BTN_UTILITY)) {
         open_page(page == P_UTIL ? P_HOME : P_UTIL);
     }
-    if ((p->held & (1u << BTN_ZONES)) && !zones_used && is_sampler(sel) &&
+    if ((p->held & (1u << BTN_ZONES)) && !zones_used &&
         time_us() - zones_at >= LONG_PRESS_US) {
         zones_used = 1;
         zones_hold();
@@ -5001,7 +6357,7 @@ static void ui_input_main(const struct panel *p)
     if (pr & (1u << BTN_ENVELOPE)) open_page(page == P_ENVELOPE ? P_FILTER : page == P_FILTER ? P_HOME : P_ENVELOPE);
     if (pr & (1u << BTN_LOOP_MODE)) {
         int pc = preset_param_channel(sel);
-        if (is_sampler(pc)) {
+        if (chan_sampler(pc)) {
             static const char *const names[] = { "LOOP OFF", "LOOP NORMAL", "LOOP GATED" };
             uint8_t *m = &preset.ch[pc].s.loop_mode;
             *m = (uint8_t)((*m + 1) % 3);
@@ -5035,8 +6391,15 @@ static void ui_input_main(const struct panel *p)
 
         if (page == P_IMPORT) {
             imp_exit();
+        } else if (page == P_WAVES) {
+            wl_browse_open(drawn_page == P_WAVES && nfields && fields[focus[P_WAVES]].f == &f_wfile
+                               ? fields[focus[P_WAVES]].arg : preset.ch[sel].nwave_files);
+        } else if (from != P_CHANNELS && sel_wave_zone()) {
+            act_wopen(0);
         } else if (import_target(from, &ch, &z)) {
             imp_open(from, ch, z, imp_last_set ? imp_last : "");
+        } else if (sel_wave_zone()) {
+            act_wopen(0);
         } else {
             ui_say("SAMPLER CHANNEL ONLY");
         }
@@ -5167,7 +6530,7 @@ static void ui_input_main(const struct panel *p)
         return;
     }
     /* DATA2 doesn't sweep zone samples ("- -" would delete). */
-    if (page == P_HOME || !r->f->set || r->f->list == L_SAMPLE || (r->f->list == L_RVPROG && !rv_has_programs())) {
+    if (page == P_HOME || !r->f->set || r->f->list == L_SAMPLE || r->f->list == L_SOURCE || (r->f->list == L_RVPROG && !rv_has_programs())) {
         return;
     }
     if (!d2_engaged && (p->data2 > d2_ref + 48 || p->data2 + 48 < d2_ref)) {
@@ -5257,7 +6620,7 @@ static int channel_ready(int ch)
 {
     int any = 0;
 
-    if (preset.ch[ch].machine) {
+    if (preset_machine(&preset.ch[ch])) {
         return 1;
     }
     for (int z = 0; z < YML_ZONES; z++) {
@@ -5280,7 +6643,7 @@ static int channel_load_permille(int ch)
     uint32_t sum = 0;
     int n = 0;
 
-    if (preset.ch[ch].machine) {
+    if (preset_machine(&preset.ch[ch])) {
         return -1;
     }
     for (int z = 0; z < YML_ZONES; z++) {
@@ -5334,7 +6697,7 @@ static int branch_kind(int ch)
 {
     int n = zone_count(ch);
 
-    if (ch < 1 || pair_of(ch - 1) != ch) {
+    if (ch < 1 || pair_of(ch - 1) != ch || !is_sampler(ch - 1)) {
         return 0;
     }
     if (!n || n != zone_count(ch - 1)) {
@@ -5389,14 +6752,20 @@ static float dest_fill(int d, int v)
     return (float)(v - lo) / (float)(hi - lo);
 }
 
+/* Destination d's live value on channel ch (a control: the selected zone's). */
+static int dest_live(int ch, int d)
+{
+    return d >= D_CTRL ? engine_zvalue[ch][cur_zone()][d - D_CTRL] : engine_value[ch][d];
+}
+
 /* A8 parameter block: name (and live value), value field, CV row. */
-static void param_block(int y, int d, const char *title)
+static void param_block(int y, int d, const char *title, uint16_t colour)
 {
     char s[24];
 
-    gfx_title(12, y, title, C_TITLE);
-    fmt_dest(s, engine_value[rview >= 0 ? rview : sel][d], d);
-    if (preset.ch[sel].mod[d].src != CV_OFF) {
+    gfx_title(12, y, title, colour);
+    fmt_dest(s, dest_live(rview >= 0 ? rview : sel, d), d);
+    if (dmod(d)->src != CV_OFF) {
         gfx_text_right(127, y, s, C_DIM);
     }
     field(12, y + 11, &f_dest, d, 0);
@@ -5405,7 +6774,7 @@ static void param_block(int y, int d, const char *title)
     }
     field(12, y + 21, &f_src, d, 0);
     field(46, y + 21, &f_amt, d, 0);
-    gfx_bar_bipolar(84, y + 22, 30, 5, (float)preset.ch[sel].mod[d].amt / AMT_MAX, C_GREEN);
+    gfx_bar_bipolar(84, y + 22, 30, 5, (float)dmod(d)->amt / AMT_MAX, C_GREEN);
 }
 
 /* Unsaved marker: a triangle, apex at (cx, y), `rows` high. */
@@ -5464,7 +6833,7 @@ static void draw_home(void)
 
         draw_channel_box(0, y, ch, 1);
         /* Zone Lock: the locked zone, flashing, in place of the CV bars (2.0). */
-        if (engine_zone_lock[ch] && !c->machine) {
+        if (engine_zone_lock[ch] && !preset_machine(c)) {
             char zn[2] = { (char)('0' + engine_zone_lock[ch]), 0 };
             if ((time_us() / 250000u) & 1u) {
                 gfx_rect(10, y - 1, 7, 9, C_WHITE);
@@ -5479,8 +6848,8 @@ static void draw_home(void)
         }
         if (branch_kind(ch)) {
             draw_branch(22, y, 38, branch_kind(ch), 0, channel_ready(ch) ? C_WHITE : C_DIM);
-        } else if (c->machine || channel_sample(ch) < 0) {
-            gfx_text(22, y, machine_name(c->machine), c->machine ? C_WHITE : C_DIM);
+        } else if (preset_machine(c) || channel_sample(ch) < 0) {
+            gfx_text(22, y, machine_name(preset_machine(c)), preset_machine(c) ? C_WHITE : C_DIM);
         } else {
             char nm[8], *dot;
             copy_n(nm, samples[channel_sample(ch)].name, 7);
@@ -5496,7 +6865,7 @@ static void draw_home(void)
                 gfx_rect(22, y + 9, 38 * lp / 1000, 1, C_TITLE);
             }
         }
-        if (c->machine) {
+        if (preset_machine(c)) {
             int h = (int)(engine_status.peak[ch] * 8.0f + 0.5f);
             h = h > 8 ? 8 : h;
             gfx_rect(64, y + 7 - h, 3, h, C_GREEN);
@@ -5617,7 +6986,7 @@ static void draw_channels(void)
         } else if (is_sampler(ch) && !chan_off(ch)) {
             draw_chname(12, y, ch, focus[P_CHANNELS] / XF_ROW_FIELDS == ch);
         } else {
-            field(12, y, &f_machine, ch, 0);
+            field(12, y, &f_machine, ch * ZONES, 0);
         }
         field(68, y, &f_mode, ch, 0);
         field(98, y, &f_xgroup, ch, 0);
@@ -5635,47 +7004,6 @@ static void draw_channels(void)
 
 #define OV_TOP  26
 #define OV_BOT  122
-#define SEC_H   11
-
-static const char *const sec_name[] = { "PITCH", "ENVELOPE", "MUTATE", "PHASE MOD", "LEVEL" };
-
-static struct ov_item {
-    int16_t y;
-    uint8_t p, x, tag, first;
-} ov_it[CONTROLS];
-static int ov_n, ov_cur[2];
-
-/* Lays the voice's params out in sections in tag (button) order; returns
- * the content height. Content y is relative to OV_TOP. */
-static int ov_build(const struct voice_desc *v, int per_row, int row_h)
-{
-    int y = 0;
-
-    ov_n = 0;
-    if (!v) {
-        return 0;
-    }
-    for (int tag = TAG_PITCH; tag <= TAG_LEVEL; tag++) {
-        int n = 0;
-
-        for (int p = 0; p < (int)v->nparams && p < CONTROLS; p++) {
-            if (v->params[p].tag != tag) {
-                continue;
-            }
-            if (n == 0) {
-                y += SEC_H;
-            } else if (n % per_row == 0) {
-                y += row_h;
-            }
-            ov_it[ov_n++] = (struct ov_item){ (int16_t)y, (uint8_t)p, (uint8_t)(12 + n % per_row * 58), (uint8_t)tag, n == 0 };
-            n++;
-        }
-        if (n) {
-            y += row_h;
-        }
-    }
-    return y;
-}
 
 /* Eases *cur toward keeping the span [top, bot) in view (top < 0: scroll
  * to the start). */
@@ -5694,14 +7022,6 @@ static int scroll_to(int *cur, int total, int view, int top, int bot)
     return *cur;
 }
 
-static int ov_scroll(int slot, int total, int foc, int row_h)
-{
-    if (foc < 0) {
-        return scroll_to(&ov_cur[slot], total, OV_BOT - OV_TOP, -1, 0);
-    }
-    return scroll_to(&ov_cur[slot], total, OV_BOT - OV_TOP, ov_it[foc].y - (ov_it[foc].first ? SEC_H : 0) - 2, ov_it[foc].y + row_h + 2);
-}
-
 static void ov_arrow(int x, int y, int down)
 {
     for (int i = 0; i < 4; i++) {
@@ -5718,83 +7038,6 @@ static void ov_end(int total, int scroll, int view)
     if (scroll < total - view) {
         ov_arrow(64, 123, 1);
     }
-}
-
-static void ov_section(const struct ov_item *it, int sy)
-{
-    int w = gfx_text(12, sy, sec_name[it->tag], C_TITLE);
-
-    gfx_rect(w + 3, sy + 4, 126 - w - 3, 1, C_FAINT);
-}
-
-static void draw_machine(void)
-{
-    char s[8];
-    const struct voice_desc *v = voices[preset.ch[sel].machine];
-    int total = ov_build(v, 2, 24), foc = focus[P_MACHINE] - 1, sc;
-
-    draw_header("MACHINE");
-    draw_channel_column();
-    field(12, 14, &f_machine, sel, 0);
-    sc = ov_scroll(0, total, foc < ov_n ? foc : -1, 24);
-    gfx_clip_y(OV_TOP, OV_BOT);
-    for (int k = 0; k < ov_n; k++) {
-        const struct ov_item *it = &ov_it[k];
-        int x = it->x, y = OV_TOP + it->y - sc, d = D_CTRL + it->p;
-        const char *name = v->params[it->p].name;
-        int a = d, vc = rview >= 0 ? rview : sel;
-        const struct field *f = rofs_sub(&f_dest, &a);
-        int foc_k = field_reg(f, a), bar = 50;
-
-        if (it->first) {
-            ov_section(it, y - SEC_H);
-        }
-        gfx_frame(x + 1, y, 56, 22, foc_k ? (fine ? C_ORANGE : C_WHITE) : C_DIM);
-        if (foc_k) {
-            gfx_text_box(x + 4, y + 3, name, C_BLACK, fine ? C_ORANGE : C_WHITE);
-        } else {
-            gfx_text(x + 4, y + 3, name, C_TITLE);
-        }
-        if (preset.ch[sel].mod[d].src != CV_OFF) {
-            gfx_text(x + 26, y + 3, "~", C_GREEN);
-        }
-        fmt_dest(s, engine_value[vc][d], d);
-        gfx_text_right(x + 54, y + 3, s, C_WHITE);
-        if (f != &f_dest && preset.ch[rview].ofs[a]) {
-            bar = 34;
-            rofs_mark(x + 40, y + 14, a);
-        }
-        gfx_bar(x + 4, y + 14, bar, 5, (float)engine_value[vc][d] / 127.0f, C_ORANGE);
-    }
-    ov_end(total, sc, OV_BOT - OV_TOP);
-    if (!v) {
-        gfx_text(12, 60, "NO MACHINE", C_DIM);
-    }
-}
-
-static void draw_machine_cv(void)
-{
-    const struct voice_desc *v = voices[preset.ch[sel].machine];
-    int total = ov_build(v, 1, 12), foc = (focus[P_MACHINE_CV]) / 2, sc;
-
-    draw_header("MACHINE CV");
-    draw_channel_column();
-    gfx_text(12, 15, machine_name(preset.ch[sel].machine), C_DIM);
-    sc = ov_scroll(1, total, foc < ov_n ? foc : -1, 12);
-    gfx_clip_y(OV_TOP, OV_BOT);
-    for (int k = 0; k < ov_n; k++) {
-        const struct ov_item *it = &ov_it[k];
-        int y = OV_TOP + it->y - sc, d = D_CTRL + it->p;
-
-        if (it->first) {
-            ov_section(it, y - SEC_H);
-        }
-        gfx_text(12, y, v->params[it->p].name, C_TITLE);
-        field(40, y, &f_src, d, 0);
-        field(70, y, &f_amt, d, 0);
-        gfx_bar_bipolar(104, y + 1, 23, 5, (float)preset.ch[sel].mod[d].amt / AMT_MAX, C_GREEN);
-    }
-    ov_end(total, sc, OV_BOT - OV_TOP);
 }
 
 #define PG_TOP 14
@@ -5820,13 +7063,15 @@ static void pg_item(int first, int h)
     pg.y += h;
 }
 
-static void pg_block(const char *title, int d)
+static void pg_block_c(const char *title, int d, uint16_t colour)
 {
     int first = nfields;
 
-    param_block(PG_TOP + 4 + pg.y - pg.sc, d, title);
+    param_block(PG_TOP + 4 + pg.y - pg.sc, d, title, colour);
     pg_item(first, PG_BLOCK_H);
 }
+
+static void pg_block(const char *title, int d) { pg_block_c(title, d, C_TITLE); }
 
 static void pg_end(void)
 {
@@ -5836,32 +7081,183 @@ static void pg_end(void)
     ov_end(pg.y, pg.sc, view);
 }
 
-/* Machine button page: `own` draws the channel's controls, then come the
- * voice's params tagged for the page; returns how many. */
-static int draw_mpage(const char *title, int tag, void (*own)(void))
+static void draw_sampler_only(void)
 {
-    const struct voice_desc *v = voices[preset.ch[sel].machine];
-    int n = 0;
+    draw_header(sampler_only_title);
+    draw_channel_column();
+    if (!sel_machine_zone()) {
+        gfx_text(12, 30, "NOT YET", C_DIM);
+        return;
+    }
+    gfx_text(12, 30, "SAMPLER ONLY", C_DIM);
+    gfx_text(12, 44, "ZONE RUNS", C_DIM);
+    gfx_text(12, 54, machine_name(sel_zone()->machine), C_WHITE);
+}
 
+/* ---- Sampler pages ---- */
+
+static int blink_on(void)
+{
+    return (time_us() / 250000u) & 1u;
+}
+
+/* Selected zone and (red) the zone last played, top right; the selected
+ * number flashes while it is locked (2.0). */
+static void draw_zone_ind(void)
+{
+    int z = cur_zone(), mn = zone_count(preset_param_channel(sel));
+    char s[4], p[2] = { (char)('1' + engine_status.zone[sel]), 0 };
+
+    if (page == P_ZONES && mn > zone_count(sel)) {
+        z = zsel[sel] < mn ? zsel[sel] : mn - 1;
+    }
+    s[0] = 'Z';
+    s[1] = (char)('1' + z);
+    s[2] = ':';
+    s[3] = 0;
+    if (!zone_count(sel)) {
+        return;
+    }
+    if (!engine_zone_lock[sel] || blink_on()) {
+        gfx_text(104, 2, s, C_WHITE);
+    }
+    gfx_text(122, 2, p, C_RED);
+}
+
+static void route_row(int y, const struct field *src, const struct field *amt, int arg, int amount)
+{
+    field(12, y, src, arg, 0);
+    field(40, y, amt, arg, 0);
+    gfx_bar_bipolar(76, y + 1, 30, 5, (float)amount / 100.0f, C_GREEN);
+}
+
+static void droute(int y, int d)
+{
+    route_row(y, &f_src, &f_amt1, d, dmod(d)->amt);
+}
+
+static void sroute(int y, int i)
+{
+    route_row(y, &f_ssrc, &f_samt, i, preset.ch[sel].s.mod[i].amt);
+}
+
+static void live(int y, int d, int v)
+{
+    char s[16];
+
+    if (dmod(d)->src != CV_OFF) {
+        fmt_sval(s, v, d == D_PITCH ? SV_PITCH : SV_LEVEL);
+        s[6] = 0;
+        gfx_text_right(127, y, s, C_DIM);
+    }
+}
+
+static void spage(const char *title, int zones)
+{
     draw_header(title);
     draw_channel_column();
-    pg_begin();
-    if (own) {
-        own();
+    if (zones) {
+        draw_zone_ind();
+    }
+}
+
+/* Button pages: the channel's blocks (blue), then the selected zone's
+ * offsets and source parameters (gold). */
+static void pg_chan(const char *title, int d, int sv)
+{
+    int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc;
+
+    if (!chan_sampler(sel)) {
+        pg_block(title, d);
+        return;
+    }
+    gfx_title(12, y, title, C_TITLE);
+    live(y, d, engine_value[rview >= 0 ? rview : sel][d]);
+    field(12, y + 11, &f_sval, sv, 0);
+    droute(y + 21, d);
+    pg_item(first, PG_BLOCK_H);
+}
+
+static void pg_route(const char *title, int route, const struct field *extra)
+{
+    int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc;
+
+    gfx_title(12, y, title, C_TITLE);
+    if (extra) {
+        field(0, y, extra, 0, 127);
+    }
+    sroute(y + 10, route);
+    pg_item(first, 24);
+}
+
+static void pg_zofs(const char *title, int sv)
+{
+    int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc;
+
+    gfx_title(12, y, title, C_YELLOW);
+    field(12, y + 10, &f_sval, sv, 0);
+    pg_item(first, 24);
+}
+
+static void zone_blocks(int tag)
+{
+    const struct voice_desc *v;
+
+    if (!zone_count(sel)) {
+        return;
+    }
+    if (tag == TAG_PITCH) {
+        pg_zofs("ZONE PITCH", SV_ZPITCH);
+    } else if (tag == TAG_LEVEL) {
+        pg_zofs("ZONE LEVEL", SV_ZLEVEL);
+    }
+    v = voices[sel_zone()->machine];
+    if (tag == TAG_TIMBRE && sel_wave_zone()) {
+        int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc;
+
+        gfx_title(12, y, "WAVE LIST", C_YELLOW);
+        field(12, y + 10, &f_wopen, 0, 0);
+        pg_item(first, 24);
     }
     for (int p = 0; v && p < (int)v->nparams && p < CONTROLS; p++) {
         if (v->params[p].tag == tag) {
-            pg_block(v->params[p].name, D_CTRL + p);
-            n++;
+            pg_block_c(v->params[p].name, D_CTRL + p, C_YELLOW);
         }
     }
-    pg_end();
-    return n;
 }
 
-static void own_pitch(void) { pg_block("PITCH", D_PITCH); }
-static void own_level(void) { pg_block("LEVEL", D_LEVEL); }
-static void sroute(int y, int i);
+static int draw_mpage(const char *title, int tag, void (*own)(void))
+{
+    int h;
+
+    draw_header(title);
+    draw_channel_column();
+    draw_zone_ind();
+    pg_begin();
+    own();
+    zone_blocks(tag);
+    h = pg.y;
+    pg_end();
+    return h;
+}
+
+static void own_pitch(void)
+{
+    pg_chan("PITCH", D_PITCH, SV_PITCH);
+    if (chan_sampler(sel)) {
+        pg_route("LINEAR FM", SM_LINFM, 0);
+        pg_route("EXP FM", SM_EXPFM, 0);
+    }
+}
+
+static void own_level(void)
+{
+    pg_chan("LEVEL", D_LEVEL, SV_LEVEL);
+    if (chan_sampler(sel)) {
+        pg_route("LINEAR AM", SM_LINAM, &f_extenv);
+        pg_route("EXP AM", SM_EXPAM, 0);
+    }
+}
 
 /* A channel value with its CV route, sampler-page style. */
 static void pg_sval(const char *title, int a, int route, const struct field *extra)
@@ -5882,11 +7278,25 @@ static void own_mutate(void)
 {
     pg_block("BIT DEPTH", D_BITS);
     pg_sval("ALIASING", SV_ALIAS, SM_ALIAS, 0);
+    if (chan_sampler(sel) && (!zone_count(sel) || !sel_zone()->machine)) {
+        int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc;
+
+        gfx_title(12, y, "REVERSE", C_TITLE);
+        field(12, y + 10, &f_rev, 0, 0);
+        gfx_title(72, y, "REV CV", C_TITLE);
+        field(72, y + 10, &f_rcv, 0, 0);
+        pg_item(first, 24);
+        first = nfields;
+        y = PG_TOP + 4 + pg.y - pg.sc;
+        gfx_title(12, y, "SMOOTH", C_TITLE);
+        field(12, y + 10, &f_smooth, 0, 0);
+        pg_item(first, 24);
+    }
 }
 
 static void own_env(void)
 {
-    int first, y;
+    int first, y, smp = chan_sampler(sel);
 
     pg_sval("START DELAY", SV_DELAY, SM_DELAY, 0);
     pg_sval("ATTACK", SV_ATTACK, SM_ATTACK, &f_afc);
@@ -5894,161 +7304,54 @@ static void own_env(void)
     first = nfields;
     y = PG_TOP + 4 + pg.y - pg.sc;
     gfx_title(12, y, "PLAY", C_TITLE);
-    gfx_title(72, y, "TRIG", C_TITLE);
+    gfx_title(smp ? 98 : 72, y, "TRIG", C_TITLE);
     field(12, y + 10, &f_play, 0, 0);
+    if (smp) {
+        gfx_title(52, y, "LOOP", C_TITLE);
+        field(52, y + 10, &f_loop, 0, 0);
+    }
     field(0, y + 10, &f_auto, sel, 127);
     pg_item(first, 24);
 }
 
-static void draw_mod_page(void)
-{
-    if (!draw_mpage("PHASE MOD", TAG_MOD, 0)) {
-        gfx_text(12, 30, "NO MOD PARAMS", C_DIM);
-        gfx_text(12, 44, machine_name(preset.ch[sel].machine), C_WHITE);
-    }
-}
-
-static void draw_sampler_only(void)
-{
-    draw_header(sampler_only_title);
-    draw_channel_column();
-    if (is_sampler(sel)) {
-        gfx_text(12, 30, "NOT YET", C_DIM);
-        return;
-    }
-    gfx_text(12, 30, "SAMPLER ONLY", C_DIM);
-    gfx_text(12, 44, "CHANNEL RUNS", C_DIM);
-    gfx_text(12, 54, machine_name(preset.ch[sel].machine), C_WHITE);
-}
-
-/* ---- Sampler pages ---- */
-
-static int blink_on(void)
-{
-    return (time_us() / 250000u) & 1u;
-}
-
-/* Selected zone and (red) the zone last played, top right; the selected
- * number flashes while it is locked (2.0). */
-static void draw_zone_ind(void)
-{
-    char s[4] = { 'Z', (char)('1' + cur_zone()), ':', 0 }, p[2] = { (char)('1' + engine_status.zone[sel]), 0 };
-
-    if (!zone_count(sel)) {
-        return;
-    }
-    if (!engine_zone_lock[sel] || blink_on()) {
-        gfx_text(104, 2, s, C_WHITE);
-    }
-    gfx_text(122, 2, p, C_RED);
-}
-
-static void route_row(int y, const struct field *src, const struct field *amt, int arg, int amount)
-{
-    field(12, y, src, arg, 0);
-    field(40, y, amt, arg, 0);
-    gfx_bar_bipolar(76, y + 1, 30, 5, (float)amount / 100.0f, C_GREEN);
-}
-
-static void droute(int y, int d)
-{
-    route_row(y, &f_src, &f_amt1, d, preset.ch[sel].mod[d].amt);
-}
-
-static void sroute(int y, int i)
-{
-    route_row(y, &f_ssrc, &f_samt, i, preset.ch[sel].s.mod[i].amt);
-}
-
-static void live(int y, int d, int v)
-{
-    char s[16];
-
-    if (preset.ch[sel].mod[d].src != CV_OFF) {
-        fmt_sval(s, v, d == D_PITCH ? SV_PITCH : SV_LEVEL);
-        s[6] = 0;
-        gfx_text_right(127, y, s, C_DIM);
-    }
-}
-
-static void spage(const char *title, int zones)
-{
-    draw_header(title);
-    draw_channel_column();
-    if (zones) {
-        draw_zone_ind();
-    }
-}
-
-static void draw_pitch_s(void)
-{
-    spage("PITCH", 1);
-    field(12, 15, &f_sval, SV_PITCH, 0);
-    live(15, D_PITCH, engine_value[rview >= 0 ? rview : sel][D_PITCH]);
-    droute(25, D_PITCH);
-    if (zone_count(sel) > 1) {
-        gfx_title(12, 37, "ZONE OFFSET", C_TITLE);
-        field(12, 47, &f_sval, SV_ZPITCH, 0);
-    }
-    gfx_title(12, 61, "LINEAR FM", C_TITLE);
-    sroute(71, SM_LINFM);
-    gfx_title(12, 85, "EXP FM", C_TITLE);
-    sroute(95, SM_EXPFM);
-}
-
-static void draw_level_s(void)
-{
-    spage("LEVEL", 1);
-    field(12, 15, &f_sval, SV_LEVEL, 0);
-    live(15, D_LEVEL, engine_value[rview >= 0 ? rview : sel][D_LEVEL]);
-    if (zone_count(sel) > 1) {
-        gfx_title(12, 29, "ZONE OFFSET", C_TITLE);
-        field(12, 39, &f_sval, SV_ZLEVEL, 0);
-    }
-    gfx_title(12, 55, "LINEAR AM", C_TITLE);
-    sroute(65, SM_LINAM);
-    field(0, 55, &f_extenv, 0, 127);
-    gfx_title(12, 81, "EXP AM", C_TITLE);
-    sroute(91, SM_EXPAM);
-}
-
-static void draw_mutate_s(void)
-{
-    spage("MUTATE", 0);
-    gfx_title(12, 14, "BIT DEPTH", C_TITLE);
-    field(12, 24, &f_dest, D_BITS, 0);
-    droute(34, D_BITS);
-    gfx_title(12, 48, "ALIASING", C_TITLE);
-    field(12, 58, &f_sval, SV_ALIAS, 0);
-    sroute(68, SM_ALIAS);
-    gfx_title(12, 82, "REVERSE", C_TITLE);
-    field(12, 92, &f_rev, 0, 0);
-    gfx_title(72, 82, "REV CV", C_TITLE);
-    field(72, 92, &f_rcv, 0, 0);
-    gfx_title(12, 106, "SMOOTH", C_TITLE);
-    field(12, 116, &f_smooth, 0, 0);
-}
-
-/* PHASE MOD (stock layout): source (a channel, a sampling input or a CV
- * whose route is grayed out otherwise), index and its CV route. */
-static void draw_phase_s(void)
+/* PHASE MOD of a sample zone (stock layout): source (a channel, a sampling
+ * input or a CV whose route is grayed out otherwise), index and its CV
+ * route. */
+static void own_phase(void)
 {
     const struct sampler_cfg *sc = &preset.ch[sel].s;
+    int first = nfields, y = PG_TOP + 4 + pg.y - pg.sc, pmi = sc->pm_index,
+        o = rview >= 0 ? preset.ch[rview].ofs[PO_PMINDEX] : 0;
     char t[16];
 
-    spage("PHASE MOD", 0);
-    gfx_title(12, 14, "SOURCE", C_TITLE);
-    field(12, 24, &f_pmsrc, 0, 0);
+    if (!chan_sampler(sel)) {
+        return;
+    }
+    gfx_title(12, y, "SOURCE", C_TITLE);
+    field(12, y + 10, &f_pmsrc, 0, 0);
     field_dim = sc->pm_source != PM_CV;
-    sroute(36, SM_PHASE);
+    sroute(y + 22, SM_PHASE);
     field_dim = 0;
-    gfx_title(12, 54, "INDEX", C_TITLE);
-    field(12, 64, &f_sval, SV_PMINDEX, 0);
-    int pmi = sc->pm_index, o = rview >= 0 ? preset.ch[rview].ofs[PO_PMINDEX] : 0;
+    pg_item(first, PG_BLOCK_H);
+    first = nfields;
+    y = PG_TOP + 4 + pg.y - pg.sc;
+    gfx_title(12, y, "INDEX", C_TITLE);
+    field(12, y + 10, &f_sval, SV_PMINDEX, 0);
     fmt_fixed(t, preset_offset_apply(PO_PMINDEX, 0, pmi, o) * 256 / 10, 1, 1, 0);
     cat(t, " SMPLS");
-    gfx_text(o ? 66 : 52, 64, t, C_FAINT);
-    sroute(76, SM_PMINDEX);
+    gfx_text(o ? 66 : 52, y + 10, t, C_FAINT);
+    sroute(y + 22, SM_PMINDEX);
+    pg_item(first, PG_BLOCK_H);
+}
+
+static void draw_mod_page(void)
+{
+    if (!draw_mpage("PHASE MOD", TAG_MOD, own_phase)) {
+        gfx_text(12, 30, "NO MOD PARAMS", C_DIM);
+        if (zone_count(sel)) {
+            gfx_text(12, 44, machine_name(sel_zone()->machine), C_WHITE);
+        }
+    }
 }
 
 /* A Stereo/Right channel keeps its own pan, its mix level is an offset
@@ -6087,27 +7390,6 @@ static void draw_panmix_s(void)
     field(70, 84, &f_mix_on, sel, 0);
 }
 
-static void draw_env_s(void)
-{
-    int first, y;
-
-    spage("ENVELOPE", 0);
-    pg_begin();
-    pg_sval("START DELAY", SV_DELAY, SM_DELAY, 0);
-    pg_sval("ATTACK", SV_ATTACK, SM_ATTACK, &f_afc);
-    pg_sval("RELEASE", SV_RELEASE, SM_RELEASE, 0);
-    first = nfields;
-    y = PG_TOP + 4 + pg.y - pg.sc;
-    gfx_title(12, y, "PLAY", C_TITLE);
-    gfx_title(52, y, "LOOP", C_TITLE);
-    gfx_title(98, y, "TRIG", C_TITLE);
-    field(12, y + 10, &f_play, 0, 0);
-    field(52, y + 10, &f_loop, 0, 0);
-    field(0, y + 10, &f_auto, sel, 127);
-    pg_item(first, 24);
-    pg_end();
-}
-
 /* ---- EQ, EQ CV and Filter (Tallent Edition pages, our look) ----
  * MUTATE -> EQ -> EQ CV -> MUTATE, ENVELOPE -> FILTER -> ENVELOPE. EDIT
  * picks the channel's settings or the selected zone's own (sample channels);
@@ -6116,13 +7398,14 @@ static void draw_env_s(void)
  * EDIT makes the zone follow again. FILTER on a Stereo/Right channel sets
  * the right side's cutoff, an offset from the master's. */
 
-static int fx_zone_edit;
+static int fx_zone_edit[2];
+#define FX_EDIT fx_zone_edit[page == P_FILTER]
 static struct eq_value eq_held;
 static struct filter_value filt_held;
 static int eq_held_owner, filt_held_owner;
 
 static int fx_ch(void) { return preset_param_channel(sel); }
-static int fx_zoned(void) { return fx_zone_edit && is_sampler(fx_ch()); }
+static int fx_zoned(void) { return FX_EDIT && zone_count(fx_ch()); }
 static struct zone_cfg *fx_zone(void) { return zcfg(fx_ch(), cur_zone()); }
 static int fx_owner(void) { return 1 + fx_ch() * 9 + (fx_zoned() ? cur_zone() : 8); }
 
@@ -6207,6 +7490,9 @@ static int get_eqf(int b) { return eq_cur()->frequency[b]; }
 static void set_eqf(int b, int v) { struct eq_value n = *eq_cur(); n.frequency[b] = (uint16_t)v; eq_apply(&n); }
 static void range_eqf(int b, int *lo, int *hi) { (void)b; *lo = 0; *hi = EQ_STEP_MAX; }
 static void fmt_eqf(char *o, int v, int b) { (void)b; fmt_step(o, v, 0); }
+/* AMOUNT in 0.25 V from the grid. */
+static int coarse_zamt(int a, int v, int s) { (void)a; return coarse_step(v, s, 25, 0); }
+
 static int coarse_freq(int a, int v, int s) { (void)a; return coarse_step(v, s, EQ_STEPS_PER_OCTAVE / 12, EQ_STEP_1K); }
 static const struct field f_eqf = { get_eqf, set_eqf, range_eqf, fmt_eqf, 0, L_NONE, 0, 0 };
 
@@ -6258,9 +7544,19 @@ static int rofs_master_get(int k)
     return v;
 }
 
+/* The source types the right side plays, as the engine reads them: 0
+ * samples, 1 machines, 2 both. */
 static int rofs_machine(void)
 {
-    return preset.ch[preset_param_channel(rofs_right())].machine != 0;
+    int r = rofs_right(), m = preset_param_channel(r), smp = 0, mac = 0;
+
+    for (int z = 0; z < ZONES; z++) {
+        const struct zone_cfg *zn = zcfg(ZONE_LIVE(zcfg(r, z)) ? r : m, z);
+
+        smp |= zn->smp != 0;
+        mac |= zn->machine != 0;
+    }
+    return mac ? 1 + smp : 0;
 }
 
 static int16_t *rofs_slot(int k)
@@ -6483,9 +7779,9 @@ static void set_eqon(int a, int v) { struct eq_value n = *eq_cur(); (void)a; n.o
 static const struct field f_eqon = { get_eqon, set_eqon, range_onoff, fmt_onoff, 0, L_VLIST, 0, hold_eqon };
 
 /* EDIT: CHAN / ZONE; hold: the zone follows its channel again. */
-static int get_scope(int a) { (void)a; return fx_zone_edit; }
-static void set_scope(int a, int v) { (void)a; fx_zone_edit = v; }
-static void act_scope(int a) { (void)a; fx_zone_edit = !fx_zone_edit; }
+static int get_scope(int a) { (void)a; return FX_EDIT; }
+static void set_scope(int a, int v) { (void)a; FX_EDIT = v; }
+static void act_scope(int a) { (void)a; FX_EDIT = !FX_EDIT; }
 static void fmt_scope(char *o, int v, int a) { (void)a; memcpy(o, v ? "ZONE" : "CHAN", 5); }
 static void hold_eqscope(int a)
 {
@@ -6637,7 +7933,7 @@ static int (*tl_coarse(const struct field *f))(int, int, int);
 /* DATA1 held while turning in an edit: the large step of f, if it has one. */
 static int (*fx_coarse(const struct field *f))(int, int, int)
 {
-    return f == &f_eqf ? coarse_freq : f == &f_eqg || f == &f_eqamt || f == &f_famt ? coarse_ten :
+    return f == &f_zamt ? coarse_zamt : f == &f_eqf ? coarse_freq : f == &f_eqg || f == &f_eqamt || f == &f_famt ? coarse_ten :
            f == &f_eqq ? coarse_q : f == &f_eqhpf ? coarse_hpf : f == &f_ftype || f == &f_fval ? coarse_fval :
            mx_coarse(f) ? mx_coarse(f) : gr_coarse(f) ? gr_coarse(f) : tl_coarse(f);
 }
@@ -6719,9 +8015,42 @@ static void eq_graph(void)
     }
 }
 
+static int fx_hinted;
+
 static void fx_hint(const char *s)
 {
+    fx_hinted = 1;
     gfx_text(12, 118, s, C_FAINT);
+}
+
+static int fx_overridden(int filter)
+{
+    return fx_zone()->filter.override * (filter != 0) + fx_zone()->eq.override * (filter == 0);
+}
+
+/* Row 108 of both pages, whatever EDIT is: the selected zone has an
+ * override that is not sounding because MIX is not ONE. */
+static void fx_zone_status(int filter)
+{
+    if (zone_count(fx_ch()) && fx_overridden(filter) && preset.ch[fx_ch()].s.zmix != ZX_ONE) {
+        gfx_text(12, 108, "OVERRIDE OFF (MIX)", C_RED);
+    }
+}
+
+static uint16_t fx_title_color(void)
+{
+    return fx_zoned() ? C_YELLOW : C_TITLE;
+}
+
+static void fx_edit_auto(void)
+{
+    static int seen_key[2] = { -1, -1 };
+    int i = page == P_FILTER, key = fx_ch() * 16 + cur_zone();
+
+    if (drawn_page != page || seen_key[i] != key) {
+        FX_EDIT = zone_count(fx_ch()) && preset.ch[fx_ch()].s.zmix == ZX_ONE && fx_overridden(i);
+    }
+    seen_key[i] = key;
 }
 
 static void draw_eq(void)
@@ -6729,11 +8058,14 @@ static void draw_eq(void)
     static const char *const bands[3] = { "LOW", "MID", "HIGH" };
     int f;
 
-    spage("EQ", fx_zoned());
+    fx_hinted = 0;
+    fx_edit_auto();
+    spage("EQ", zone_count(fx_ch()));
+    fx_zone_status(0);
     eq_graph();
-    field_dim = eq_following();
+    field_dim = 0;
     for (int b = 0; b < 3; b++) {
-        gfx_title(12 + 40 * b, 46, bands[b], C_TITLE);
+        gfx_title(12 + 40 * b, 46, bands[b], fx_title_color());
     }
     for (int b = 0; b < 3; b++) {
         field(12 + 40 * b, 56, &f_eqf, b, 0);
@@ -6744,13 +8076,13 @@ static void draw_eq(void)
     for (int b = 0; b < 3; b++) {
         field(12 + 40 * b, 76, &f_eqq, b, 0);
     }
-    gfx_title(12, 90, "HPF", C_TITLE);
-    gfx_title(52, 90, "EQ", C_TITLE);
+    gfx_title(12, 90, "HPF", fx_title_color());
+    gfx_title(52, 90, "EQ", fx_title_color());
     field(12, 100, &f_eqhpf, 0, 0);
     field(52, 100, &f_eqon, 0, 0);
     field_dim = 0;
     f = focus[P_EQ];
-    if (is_sampler(fx_ch())) {
+    if (zone_count(fx_ch())) {
         int hold = f == 11 && fx_zoned() && fx_zone()->eq.override;
         gfx_title(hold ? 72 : 92, 90, hold ? "HOLD:CLR" : "EDIT", C_TITLE);
         field(92, 100, &f_eqscope, 0, 0);
@@ -6791,7 +8123,7 @@ static void draw_eqcv(void)
     int f = focus[P_EQCV];
 
     spage("EQ CV", fx_zoned());
-    field_dim = eq_following();
+    field_dim = 0;
     for (int m = 0; m < EQ_MOD_COUNT; m++) {
         int y = 16 + m * 13;
         gfx_text(12, y, names[m], C_TITLE);
@@ -6856,21 +8188,24 @@ static void draw_filter(void)
     const char *cut = filt_right() ? "CUTOFF R" : filt_paired() ? "CUTOFF L" : "CUTOFF";
     struct field_ref fr;
 
-    spage("FILTER", fx_zoned());
+    fx_hinted = 0;
+    fx_edit_auto();
+    spage("FILTER", zone_count(fx_ch()));
+    fx_zone_status(1);
     filt_graph();
-    field_dim = filt_following();
-    gfx_title(12, 39, "TYPE", C_TITLE);
-    gfx_title(70, 39, cut, C_TITLE);
+    field_dim = 0;
+    gfx_title(12, 39, "TYPE", fx_title_color());
+    gfx_title(70, 39, cut, fx_title_color());
     field(12, 49, &f_ftype, FILTER_MOD_TYPE, 0);
     field(70, 49, &f_fval, FILTER_MOD_CUTOFF, 0);
     field(12, 59, &f_fsrc, FILTER_MOD_TYPE, 0);
     field(34, 59, &f_famt, FILTER_MOD_TYPE, 0);
     field(70, 59, &f_fsrc, FILTER_MOD_CUTOFF, 0);
     field(92, 59, &f_famt, FILTER_MOD_CUTOFF, 0);
-    gfx_title(12, 73, "RES", C_TITLE);
+    gfx_title(12, 73, "RES", fx_title_color());
     field(12, 83, &f_fval, FILTER_MOD_RESONANCE, 0);
     if (extra) {
-        gfx_title(70, 73, v->type == FILTER_DUAL ? "OFFSET" : "SPREAD", C_TITLE);
+        gfx_title(70, 73, v->type == FILTER_DUAL ? "OFFSET" : "SPREAD", fx_title_color());
         field(70, 83, &f_fval, FILTER_MOD_EXTRA, 0);
     }
     field(12, 93, &f_fsrc, FILTER_MOD_RESONANCE, 0);
@@ -6880,8 +8215,11 @@ static void draw_filter(void)
         field(92, 93, &f_famt, FILTER_MOD_EXTRA, 0);
     }
     field_dim = 0;
-    if (is_sampler(fx_ch())) {
-        field(76, 2, &f_fscope, 0, 0);
+    if (zone_count(fx_ch())) {
+        if (!extra) {
+            gfx_title(92, 90, "EDIT", C_TITLE);
+        }
+        field(92, 100, &f_fscope, 0, 0);
     }
     f = focus[P_FILTER];
     if (f >= nfields) {
@@ -7832,14 +9170,14 @@ static int gr_paired(void) { int m = fx_ch(); return m + 1 < CHANNELS && preset.
 
 static int gr_machine(const char *title)
 {
-    if (is_sampler(sel)) {
+    if (is_sampler(sel) || chan_has_sample(sel)) {
         return 0;
     }
     draw_header(title);
     draw_channel_column();
     gfx_text(12, 30, "SAMPLER ONLY", C_DIM);
     gfx_text(12, 44, "CHANNEL RUNS", C_DIM);
-    gfx_text(12, 54, machine_name(preset.ch[sel].machine), C_WHITE);
+    gfx_text(12, 54, machine_name(preset_machine(&preset.ch[sel])), C_WHITE);
     return 1;
 }
 
@@ -7972,7 +9310,14 @@ static void set_tl(int f, int v)
     case TL_SPEED: t->speed = (int16_t)v; break;
     case TL_INPUT: t->input = (int8_t)(v + TA_SRC_OFF); break;
     case TL_PPQN: t->ppqn = tl_ppqns[v]; break;
-    default: zcfg(fx_ch(), cur_zone())->beats = (uint8_t)v; break;
+    default: {
+        struct zone_cfg *z = zcfg(fx_ch(), cur_zone());
+        struct zone_cfg was = *z;
+
+        z->beats = (uint8_t)v;
+        zone_mirror(fx_ch(), cur_zone(), ZM_SOURCE, &was);
+        break;
+    }
     }
 }
 
@@ -8016,7 +9361,10 @@ static void hold_tl(int f)
     struct zone_cfg *z = zcfg(fx_ch(), cur_zone());
 
     if (f == TL_BEATS && z->beats) {
+        struct zone_cfg was = *z;
+
         z->beats = 0;
+        zone_mirror(fx_ch(), cur_zone(), ZM_SOURCE, &was);
         ui_say("BEATS AUTO");
     } else if (f == TL_SPEED && t->speed) {
         t->speed = 0;
@@ -8221,71 +9569,297 @@ static void draw_pos(int loop)
     }
 }
 
+static void zone_name(char *t, int ch, int z)
+{
+    const struct zone_cfg *c = zcfg(ch, z);
+
+    if (c->machine) {
+        copy_n(t, machine_name(c->machine), 13);
+    } else {
+        const struct sample *m = zone_smp(ch, z);
+        char *dot;
+
+        copy_n(t, m ? m->name : "?", 13);
+        if ((dot = strchr(t, '.'))) {
+            *dot = 0;
+        }
+    }
+}
+
+/* SELECT, its CV / STEP / BY, HOLD, MIX; the sub-setting goes first when the
+ * line does not fit. */
+static void zones_summary(char *o, const struct sampler_cfg *s)
+{
+    static const char *const sel_n[] = { "GATE", "CONT", "RAND", "ADV" }, *const hold_n[] = { "NONE", "PITCH", "ALL" },
+                             *const mix_n[] = { "ONE", "XFADE", "ALL" };
+    char sub[8];
+
+    sub[0] = 0;
+    if (s->zones_rt == ZSEL_RANDOM) {
+        cat(sub, s->rby == ZB_VOLT ? "LINEAR" : "INDEX");
+    } else if (s->zones_rt == ZSEL_ADVANCE) {
+        if (s->stepm == ZS_VOLT) {
+            fmt_fixed(sub, zsel_amount(s->step, s->step), 2, 1, 1);
+        } else {
+            cat(sub, "INDEX");
+        }
+    } else {
+        fmt_src(sub, s->zones_cv);
+    }
+    o[0] = 0;
+    cat(o, sel_n[s->zones_rt & 3]);
+    cat(o, " ");
+    cat(o, sub);
+    cat(o, " ");
+    cat(o, hold_n[s->hold % 3]);
+    cat(o, " ");
+    cat(o, mix_n[s->zmix % 3]);
+    if (strlen(o) > 19) {
+        o[0] = 0;
+        cat(o, sel_n[s->zones_rt & 3]);
+        cat(o, " ");
+        cat(o, hold_n[s->hold % 3]);
+        cat(o, " ");
+        cat(o, mix_n[s->zmix % 3]);
+    }
+}
+
 static void draw_zones(void)
 {
-    int n = zone_count(sel), cz = cur_zone(), sr = preset_param_channel(sel) != sel;
-    int top = 16, bot = 104;
-    const struct sampler_cfg *s = &preset.ch[preset_param_channel(sel)].s;
+    int n = zone_count(sel), m = preset_param_channel(sel), sr = m != sel;
+    int mn = zone_count(m), rows = sr && mn > n ? mn : n, ln;
+    int lay = sr && bounds_of(sel) == preset.ch[m].s.zone ? m : sel;
+    int top = 16, bot = 104, cz = sr ? (zsel[sel] < rows ? zsel[sel] : rows ? rows - 1 : 0) : cur_zone();
+    const struct sampler_cfg *s = &preset.ch[m].s;
     char t[24];
+    int zrow_idx[ZONES] = { 0 };
 
+    ln = zone_count(lay);
     spage(sr ? "ZONES (R)" : "ZONES", 1);
-    /* Voltage bar, +5 V at the top: boundaries, the selected zone, the CV. */
     gfx_frame(13, top, 5, bot - top + 1, C_DIM);
-    for (int z = 0; z < n; z++) {
-        int y0 = z ? top + (500 - zcfg(sel, z - 1)->minv) * (bot - top) / 1000 : top;
-        int y1 = z + 1 < n ? top + (500 - zcfg(sel, z)->minv) * (bot - top) / 1000 : bot;
+    for (int z = 0; z < ln; z++) {
+        int y0 = z ? top + (500 - zcfg(lay, z - 1)->minv) * (bot - top) / 1000 : top;
+        int y1 = z + 1 < ln ? top + (500 - zcfg(lay, z)->minv) * (bot - top) / 1000 : bot;
         if (z == cz) {
             gfx_rect(14, y0, 3, y1 - y0 + 1, C_TITLE);
         }
-        if (z + 1 < n) {
+        if (z + 1 < ln) {
             gfx_rect(12, y1, 7, 1, C_WHITE);
         }
     }
-    if (s->zones_cv && n > 1) {
-        float v = engine_cv(s->zones_cv, preset_param_channel(sel));
-        int y = top + (int)((5.0f - v) * (float)(bot - top) / 10.0f);
+    if (ln > 1) {
+        int v = engine_status.zone_volts[sel], y = top + (500 - v) * (bot - top) / 1000;
+
         gfx_rect(19, y < top ? top : y > bot ? bot : y, 2, 1, C_YELLOW);
     }
-    for (int z = 0; z <= n && z < ZONES; z++) {
-        int y = top + z * 10, foc = field_reg(&f_zsmp, sel * ZONES + z);
-        const struct sample *m = z < n ? zone_smp(sel, z) : 0;
-        if (z < n) {
-            char *dot;
-            copy_n(t, m ? m->name : "?", 13);
-            if ((dot = strchr(t, '.'))) {
-                *dot = 0;
+    for (int z = 0; z < rows + 1 && z < ZONES; z++) {
+        int y = top + z * 10;
+
+        if (z < rows) {
+            int own = !sr || right_own(sel, z), src = own ? sel : m;
+            int bown = sr && zones_bound_own(&preset.ch[m].s, &preset.ch[sel].s, z);
+            int foc, h = (int)(engine_status.zpeak[sel][z] * 7.0f + 0.5f);
+            const struct sample *sm = zone_smp(src, z);
+
+            zrow_idx[z] = nfields;
+            foc = field_reg(&f_zsrc, sel * ZONES + z);
+            zone_name(t, src, z);
+            if (foc) {
+                gfx_text_box(24, y, t, C_BLACK, fine ? C_ORANGE : own ? C_WHITE : C_DIM);
+                if (z != zsel[sel]) {
+                    zone_select(sel, z);
+                }
+            } else {
+                gfx_text(24, y, t, !(own || bown) || (!sr && sm && sm->state != SMP_READY) ? C_DIM : C_WHITE);
+            }
+            h = h > 7 ? 7 : h;
+            gfx_rect(20, y + 7 - h, 3, h, C_ORANGE);
+            if (z + 1 < ln) {
+                int mirrored = sr && z < mn - 1 && !bown;
+
+                field_dim = mirrored;
+                if (field(0, y, &f_zvolt, z, 127)) {
+                    zone_select(sel, z);
+                }
+                field_dim = 0;
+            } else {
+                gfx_text_right(127, y, "-5.00", C_FAINT);
             }
         } else {
-            memcpy(t, "++", 3);
-        }
-        if (foc) {
-            gfx_text_box(24, y, t, C_BLACK, fine ? C_ORANGE : C_WHITE);
-            if (z < n && z != zsel[sel]) {
-                zone_select(sel, z);
+            int foc = field_reg(&f_zsrc, sel * ZONES + z);
+
+            if (foc) {
+                gfx_text_box(24, y, "++", C_BLACK, fine ? C_ORANGE : C_WHITE);
+            } else {
+                gfx_text(24, y, "++", C_WHITE);
             }
-        } else {
-            gfx_text(24, y, t, m && m->state != SMP_READY ? C_DIM : C_WHITE);
-        }
-        if (z < n && (engine_status.awake >> sel) & 1 && engine_status.zone[sel] == z) {
-            gfx_rect(21, y + 2, 2, 3, C_RED);
-        }
-        if (z + 1 < n) {
-            if (field(0, y, &f_zvolt, z, 127)) {
-                zone_select(sel, z);
-            }
-        } else if (z < n) {
-            gfx_text_right(127, y, "-5.00", C_FAINT);
         }
     }
-    if (sr) {
-        memcpy(t, "ZONE CV: CH ", 13);
-        t[12] = (char)('1' + preset_param_channel(sel));
-        t[13] = 0;
-        gfx_text(12, 110, t, C_FAINT);
+    if (zrow_want >= 0) {
+        focus[P_ZONES] = zrow_idx[zrow_want < ZONES ? zrow_want : ZONES - 1];
+        zrow_want = -1;
+    }
+    zones_summary(t, s);
+    gfx_text(12, 118, t, C_DIM);
+}
+
+static void zs_sub(int y, const char *title, const struct field *f, int arg)
+{
+    gfx_rect(14, y - 3, 1, 6, C_DIM);
+    gfx_rect(14, y + 3, 4, 1, C_DIM);
+    gfx_title(20, y, title, C_TITLE);
+    field(0, y, f, arg, 127);
+}
+
+static void zs_sub2(int y, const char *title, const struct field *f, int arg)
+{
+    gfx_rect(20, y - 3, 1, 6, C_DIM);
+    gfx_rect(20, y + 3, 4, 1, C_DIM);
+    gfx_title(26, y, title, C_TITLE);
+    field(0, y, f, arg, 127);
+}
+
+static void draw_zsetup(void)
+{
+    const struct sampler_cfg *s = &preset.ch[sel].s;
+    int y = 38;
+
+    spage("ZONE SETUP", 0);
+    gfx_title(12, 16, "RANGE", C_TITLE);
+    field(0, 16, &f_zrange, 0, 127);
+    gfx_title(12, y, "SELECT", C_TITLE);
+    field(0, y, &f_zrt, 0, 127);
+    y += 11;
+    if (s->zones_rt == ZSEL_ADVANCE) {
+        zs_sub(y, "STEP", &f_zstepm, 0);
+        if (s->stepm == ZS_VOLT) {
+            y += 11;
+            zs_sub2(y, "AMOUNT", &f_zamt, 0);
+        }
+    } else if (s->zones_rt == ZSEL_RANDOM) {
+        zs_sub(y, "BY", &f_zby, 0);
     } else {
-        gfx_title(12, 110, "CV", C_TITLE);
-        field(30, 110, &f_zcv, 0, 0);
-        field(0, 110, &f_zrt, 0, 127);
+        zs_sub(y, "CV", &f_zcv, 0);
+    }
+    y += 11;
+    gfx_title(12, y, "HOLD", C_TITLE);
+    field(0, y, &f_zhold, 0, 127);
+    y += 11;
+    gfx_title(12, y, "MIX", C_TITLE);
+    field(0, y, &f_zmix, 0, 127);
+    y += 11;
+    if (s->zmix == ZX_XFADE) {
+        zs_sub(y, "WIDTH", &f_zwidth, 0);
+        y += 11;
+        gfx_rect(14, y - 3, 1, 6, C_DIM);
+        gfx_rect(14, y + 3, 4, 1, C_DIM);
+        gfx_text(20, y, "~", C_GREEN);
+        field(28, y, &f_wsrc, 0, 0);
+        field(54, y, &f_wamt, 0, 0);
+        gfx_bar_bipolar(88, y + 1, 36, 5, (float)s->mod[SM_WIDTH].amt / 100.0f, C_GREEN);
+    }
+    if (focus[P_ZSETUP] >= nfields) {
+        focus[P_ZSETUP] = nfields - 1;
+    }
+}
+
+static void wl_status(char *o, int st, int waves, uint16_t *c)
+{
+    static const char *const names[] = { "...", "OK", "MISSING", "BAD WAV", "TOO LONG", "NOMEM", "NO SLOT", "NO CARD" };
+
+    o[0] = 0;
+    cat(o, names[st]);
+    if (st == WL_OK && waves > 1) {
+        cat(o, " x");
+        put_uint(o + 4, (unsigned)waves, 1);
+    }
+    *c = st == WL_OK || st == WL_PENDING ? C_FAINT : st == WL_NOSLOT ? C_YELLOW : C_RED;
+}
+
+/* The channel's wave list, a row to an entry: first slot, file, state. Row 0 is
+ * the card browser, the row after the last entry "++" (DATA1 click: pick a file
+ * of the folder; long press: move, remove, clear). */
+static void draw_waves(void)
+{
+    const struct channel_cfg *c = &preset.ch[sel];
+    int n = c->nwave_files, rows = 10, total = n + 2, top = focus[P_WAVES] - rows / 2;
+    static int last_key = -1;
+    static uint32_t since;
+    char s[24], *e;
+
+    draw_header("WAVES");
+    draw_channel_column();
+    if (n) {
+        e = put_uint(s, (unsigned)wl_used(sel), 1);
+        *e++ = '/';
+        put_uint(e, wavelist_slots(sel), 1);
+    } else {
+        s[0] = 0;
+        cat(s, "BUILT-IN");
+    }
+    gfx_text_right(127, 2, s, C_DIM);
+    top = top > total - rows ? total - rows : top;
+    top = top < 0 ? 0 : top;
+    for (int row = 0; row < total; row++) {
+        int y = 16 + (row - top) * 10, vis = row >= top && row < top + rows;
+        int foc = field_reg(row == 0 ? &f_wcard : &f_wfile, row == 0 ? 0 : row - 1);
+
+        if (!vis) {
+            continue;
+        }
+        if (row == 0 || row == n + 1) {
+            const char *t = row ? "++" : "FROM CARD...";
+
+            if (foc) {
+                gfx_text_box(12, y, t, C_BLACK, C_WHITE);
+            } else {
+                gfx_text(12, y, t, row ? C_WHITE : C_TITLE);
+            }
+        } else {
+            int k = row - 1, first, waves, st = wavelist_entry(sel, k, &first, &waves);
+            const struct sample *m = c->wave_files[k] && samples_valid(c->wave_files[k] - 1) ? &samples[c->wave_files[k] - 1] : 0;
+            char nm[24], num[4] = "--";
+            uint16_t sc;
+            int w;
+
+            if (first >= 0) {
+                put_uint(num, (unsigned)first, 2);
+            }
+            wl_status(s, st, waves, &sc);
+            w = gfx_text_width(s);
+            copy_n(nm, m ? m->name : "?", 20);
+            strip_wav(nm);
+            gfx_text(12, y, num, C_DIM);
+            oled_clip_x(26, 124 - w);
+            if (foc || (wlm.on && wlm.k == k)) {
+                int key = focus[P_WAVES] << 16 ^ c->wave_files[k] ^ sel << 24, over = gfx_text_width(nm) - 1 - (124 - w - 26);
+                uint16_t bg = wlm.on && wlm.k == k ? C_ORANGE : fine ? C_ORANGE : C_WHITE;
+
+                if (key != last_key) {
+                    last_key = key;
+                    since = time_us();
+                }
+                if (over > 0) {
+                    gfx_rect(25, y - 1, 124 - w - 25, FONT_H + 2, bg);
+                    gfx_text(26 - marquee_off(over, since), y, nm, C_BLACK);
+                } else {
+                    gfx_text_box(26, y, nm, C_BLACK, bg);
+                }
+            } else {
+                gfx_text(26, y, nm, st == WL_OK ? C_WHITE : C_DIM);
+            }
+            oled_clip_x(0, OLED_W);
+            gfx_text_right(127, y, s, sc);
+        }
+    }
+    if (wlm.on) {
+        gfx_text(12, 120, "MOVE: CLICK DROPS", C_FAINT);
+    } else if (n && wavelist_failed(sel)) {
+        gfx_text(12, 120, storage_card() ? "KEEPING PREVIOUS WAVES" : "NO CARD: KEEPING WAVES", C_YELLOW);
+    } else if (n && !storage_card()) {
+        gfx_text(12, 120, "NO CARD", C_YELLOW);
+    } else if (!n) {
+        gfx_text(12, 120, "8 BUILT-IN WAVES", C_FAINT);
     }
 }
 
@@ -8315,7 +9889,8 @@ static const struct util_item util_items[] = {
     { "TEST WATCHDOG", UK_WDT, 0, 0 },
 };
 #define UTIL_ALL ((int)(sizeof(util_items) / sizeof(util_items[0])))
-#define UTIL_ITEMS (FW_RELEASE ? UTIL_ALL - 1 : UTIL_ALL)
+/* The last three (PANEL TEST, MACHINE BENCH, TEST WATCHDOG) are development only. */
+#define UTIL_ITEMS (FW_RELEASE ? UTIL_ALL - 3 : UTIL_ALL)
 #define UTIL_ROWS 10
 
 static void act_testwdt(int a)
@@ -8512,11 +10087,13 @@ static void draw_audio(void)
     for (int i = 0; i < 14; i++) {
         stat_line((i & 1) * 66, 8 + (i / 2) * 8, names[i], vals[i], (int)((warn >> i) & 1u));
     }
-    gfx_text(0, 64, "AWAKE", C_DIM);
+    stat_line(0, 64, "STOLEN", engine_status.stolen, 1);
     for (int i = 0; i < 8; i++) {
         char c[2] = { (char)('1' + i), 0 };
-        gfx_text(40 + i * 10, 64, c, (engine_status.awake >> i) & 1 ? C_GREEN : C_FAINT);
+        gfx_text(66 + i * 6, 64, c, (engine_status.awake >> i) & 1 ? C_GREEN : C_FAINT);
     }
+    fmt_int(n, engine_status.voices_max);
+    gfx_text_right(127, 64, n, C_WHITE);
     /* Stage times, us: worst block and mean over the last ~2.7 s. */
     prof_get(&pv);
     gfx_rect(0, 71, 128, 1, C_FAINT);
@@ -8813,55 +10390,90 @@ static void build_tag(int y, const char *b)
     gfx_text_right(124, y, t, C_DIM);
 }
 
+/* Text from x that wraps at spaces (or hard) at the screen's right edge;
+ * returns the y after it. */
+static int about_wrap(int x, int y, const char *s, uint16_t c)
+{
+    int fits = (OLED_W - x) / GFX_CHAR_W;
+    char line[24];
+
+    for (;;) {
+        int n = (int)strlen(s), k;
+
+        if (n <= fits) {
+            gfx_text(x, y - about_top, s, c);
+            return y + GFX_LINE_H;
+        }
+        for (k = fits; k > 0 && s[k] != ' '; k--) {
+        }
+        if (!k) {
+            k = fits;
+        }
+        memcpy(line, s, (size_t)k);
+        line[k] = 0;
+        gfx_text(x, y - about_top, line, c);
+        y += GFX_LINE_H;
+        s += k;
+        if (*s == ' ') {
+            s++;
+        }
+    }
+}
+
 static void draw_about(void)
 {
-    gfx_title(0, 2, "ABOUT", C_TITLE);
-    gfx_text(0, 18, "ASSIMIL8OR MACHINES", C_WHITE);
-    gfx_text(0, 30, "FIRMWARE", C_DIM);
-    {
-        char s[24];
-        ver_split(s, fw_version, 19);
-        gfx_text(0, 40, s, C_WHITE);
-        gfx_text_right(127, 30, FW_HASH, C_DIM);
-    }
-    gfx_text(0, 52, "MACHINES", C_DIM);
-    {
-        char s[32];
-        char *e = put_uint(s, VOICE_COUNT - 1, 1);
-        cat(e, " VOICES");
-        gfx_text(0, 61, s, C_WHITE);
-        s[0] = 0;
-        for (int f = 0; f < FAMILY_COUNT; f++) {
-            if (f) {
-                cat(s, " ");
-            }
-            cat(s, families[f].name);
+    char s[32];
+    int y, end;
+
+    gfx_clip_y(14, OLED_H);
+    gfx_text(0, 18 - about_top, "ASSIMIL8OR MACHINES", C_WHITE);
+    gfx_text(0, 30 - about_top, "FIRMWARE", C_DIM);
+    ver_split(s, fw_version, 19);
+    gfx_text(0, 40 - about_top, s, C_WHITE);
+    gfx_text_right(127, 30 - about_top, FW_HASH, C_DIM);
+    gfx_text(0, 52 - about_top, "MACHINES", C_DIM);
+    cat(put_uint(s, VOICE_COUNT - 1, 1), " VOICES");
+    gfx_text_right(127, 52 - about_top, s, C_WHITE);
+    s[0] = 0;
+    for (int f = 0; f < FAMILY_COUNT; f++) {
+        if (f) {
+            cat(s, " ");
         }
-        gfx_text(0, 70, s, C_WHITE);
+        cat(s, families[f].name);
     }
-    gfx_text(0, 79, "CV CAL", C_DIM);
-    gfx_text(42, 79, cal_source, C_WHITE);
-    gfx_text(0, 88, "FOLDER", C_DIM);
+    y = about_wrap(0, 61, s, C_WHITE);
+    gfx_text(0, y - about_top, "CV CAL", C_DIM);
+    y = about_wrap(42, y, cal_source, C_WHITE);
+    gfx_text(0, y - about_top, "FOLDER", C_DIM);
+    copy_n(s, storage_folder()[0] ? storage_folder() : storage_card() ? "NONE" : "NO CARD", 14);
+    gfx_text(42, y - about_top, s, C_WHITE);
+    y += GFX_LINE_H;
+    /* Presets loaded, and the folder's complete load time. */
     {
-        char s[24];
-        copy_n(s, storage_folder()[0] ? storage_folder() : storage_card() ? "NONE" : "NO CARD", 14);
-        gfx_text(42, 88, s, C_WHITE);
-        /* Presets loaded, and the folder's complete load time. */
         char *e = put_uint(s, (unsigned)(storage_total() - storage_pending()), 1);
+
         cat(e, " IN ");
         fmt_fixed(e + 4, (int)(storage_load_us() / 10000u), 2, 1, 0);
         cat(s, " S");
-        gfx_text(0, 97, s, C_WHITE);
+        gfx_text(0, y - about_top, s, C_WHITE);
+        y += GFX_LINE_H;
     }
     if (storage_error) {
-        gfx_text(0, 106, storage_error, C_RED);
+        y = about_wrap(0, y, storage_error, C_RED);
     }
-    {
-        char s[12];
-        put_uint(s, mpu_mhz(), 1);
-        gfx_text(0, 117, "MPU", C_DIM);
-        gfx_text(24, 117, s, C_WHITE);
-        gfx_text(24 + gfx_text_width(s) + 6, 117, "MHZ", C_DIM);
+    if (y < 117) {
+        y = 117;
+    }
+    put_uint(s, mpu_mhz(), 1);
+    gfx_text(0, y - about_top, "MPU", C_DIM);
+    gfx_text(24, y - about_top, s, C_WHITE);
+    gfx_text(24 + gfx_text_width(s) + 6, y - about_top, "MHZ", C_DIM);
+    end = y + GFX_LINE_H;
+    gfx_clip_y(0, OLED_H);
+    gfx_rect(0, 0, OLED_W, 14, C_BLACK);
+    gfx_title(0, 2, "ABOUT", C_TITLE);
+    if (about_top > end - OLED_H) {
+        about_top = end > OLED_H ? end - OLED_H : 0;
     }
 }
 
@@ -8948,13 +10560,25 @@ static void draw_folders(const char *title, const struct field *f)
     }
 }
 
+static int wl_listed(int ch, const char *name)
+{
+    const struct channel_cfg *c = &preset.ch[ch];
+
+    for (int k = 0; k < c->nwave_files; k++) {
+        if (c->wave_files[k] && samples_valid(c->wave_files[k] - 1) && ieq(samples[c->wave_files[k] - 1].name, name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void draw_import(void)
 {
     int n = imp_rows(), rows = 9, top = focus[P_IMPORT] - rows / 2;
-    char s[64], t[8] = "CH";
-    int tgt = ieq(imp.dir, storage_folder()) ? imp.snap.ch[imp.ch].s.zone[imp.from == P_ZONES ? imp.z : 0].smp - 1 : -1;
+    char s[64], t[8] = "CH", cnt[12];
+    int tgt = !imp.wave && ieq(imp.dir, storage_folder()) ? imp.snap.ch[imp.ch].s.zone[imp.from == P_ZONES ? imp.z : 0].smp - 1 : -1;
 
-    gfx_title(0, 2, "IMPORT", C_TITLE);
+    gfx_title(0, 2, imp.wave ? "WAVES" : "IMPORT", C_TITLE);
     t[2] = (char)('1' + imp.ch);
     t[3] = 0;
     if (imp.from == P_ZONES) {
@@ -8963,6 +10587,14 @@ static void draw_import(void)
         t[6] = 0;
     }
     gfx_text_right(127, 3, t, C_ORANGE);
+    if (storage_bcount()) {
+        int e = imp_entry(focus[P_IMPORT]);
+        char *o = put_uint(cnt, e >= 0 ? (unsigned)e + 1 : 0, 1);
+
+        *o++ = '/';
+        put_uint(o, (unsigned)storage_bcount(), 1);
+        gfx_text_right(127 - gfx_text_width(t) - 6, 3, cnt, C_DIM);
+    }
     s[0] = '/';
     if (strlen(imp.dir) > 19) {
         memcpy(s + 1, "..", 2);
@@ -8974,10 +10606,13 @@ static void draw_import(void)
     top = top > n - rows ? n - rows : top;
     top = top < 0 ? 0 : top;
     for (int row = top; row < n && row < top + rows; row++) {
-        int y = 26 + (row - top) * 10, e = imp_entry(row), cur = 0;
+        int y = 26 + (row - top) * 10, e = imp_entry(row), cur = 0, added = 0;
         uint16_t c = C_WHITE;
 
-        if (e < 0) {
+        if (imp_fill_row(row)) {
+            memcpy(s, "FILL FROM FOLDER", 17);
+            c = C_ORANGE;
+        } else if (e < 0) {
             memcpy(s, "../", 4);
             c = C_DIM;
         } else {
@@ -8988,14 +10623,24 @@ static void draw_import(void)
             } else {
                 strip_wav(s);
                 cur = tgt >= 0 && ieq(storage_bname(e), samples[tgt].name);
+                added = imp.wave && wl_listed(imp.ch, storage_bname(e));
             }
         }
-        list_row(0, 128, 5, y, s, c, row == focus[P_IMPORT], cur, imp.moved_at);
+        if (imp.wave && e >= 0 && !storage_bisdir(e)) {
+            if (added) {
+                gfx_text(5, y, "+", C_GREEN);
+            }
+            list_row(0, 128, 13, y, s, c, row == focus[P_IMPORT], cur, imp.moved_at);
+        } else {
+            list_row(0, 128, 5, y, s, c, row == focus[P_IMPORT], cur, imp.moved_at);
+        }
     }
     if (!n) {
         gfx_text(3, 26, "NO WAVS", C_DIM);
     }
-    gfx_text(0, 120, pref_auto_audition ? "AUDITION ON" : "AUDITION OFF", C_FAINT);
+    if (!imp.wave) {
+        gfx_text(0, 120, pref_auto_audition ? "AUDITION ON" : "AUDITION OFF", C_FAINT);
+    }
 }
 
 static void draw_fname(void)
@@ -9047,10 +10692,6 @@ static void draw_software(void)
 
     gfx_title(0, 2, "LOAD SOFTWARE", C_TITLE);
     switch (st) {
-    case UPD_SCANNING:
-        gfx_text(4, 24, "READING 1:/APP", C_WHITE);
-        sw_bar(44, update_percent(), C_DIM);
-        return;
     case UPD_COPYING:
     case UPD_VERIFYING:
         gfx_text(4, 24, st == UPD_COPYING ? "WRITING BOOT CARD" : "VERIFYING", C_WHITE);
@@ -9070,48 +10711,69 @@ static void draw_software(void)
         return;
     }
     sw_done_at = 0;
-    if (st == UPD_IDLE) {
-        gfx_text(4, 24, "INSERT A CARD WITH", C_WHITE);
-        gfx_text(4, 34, "THE SOFTWARE (APP)", C_WHITE);
-        gfx_text(4, 44, "AT ITS ROOT, THEN", C_WHITE);
-        gfx_text(4, 54, "CLICK DATA1", C_WHITE);
-        gfx_text(4, 117, "UTILITY: EXIT", C_FAINT);
-        return;
-    }
-    if (st == UPD_NONE) {
+    if (st == UPD_NONE || st == UPD_IDLE) {
         gfx_text(4, 24, update_error ? update_error : "NO APP ON CARD", C_YELLOW);
-        gfx_text(4, 38, "PUT A FILE NAMED APP", C_DIM);
-        gfx_text(4, 48, "IN THE CARD'S ROOT", C_DIM);
-    } else if (st == UPD_BAD || st == UPD_FAILED) {
-        gfx_text(4, 18, st == UPD_BAD ? "APP REJECTED" : "INSTALL FAILED", C_RED);
-        gfx_text(4, 30, update_error ? update_error : "", C_WHITE);
-        if (st == UPD_BAD) {
-            put_uint(s, update_size(), 1);
-            cat(s, " BYTES");
-            gfx_text(4, 40, s, C_DIM);
-        }
-        gfx_text(4, 52, update_error && !strcmp_(update_error, "CHECK THE BOOT CARD") ?
-                 "BOOT CARD STATE UNKNOWN" : "BOOT CARD UNCHANGED", C_DIM);
-    } else if (st == UPD_FOUND) {
-        gfx_text(4, 16, "ON CARD", C_DIM);
-        build_tag(16, ver_split(s, update_found(), 19));
-        gfx_text(4, 26, s, update_kind() == APP_UNKNOWN ? C_YELLOW : C_WHITE);
-        put_uint(s, update_size(), 1);
-        cat(s, " BYTES");
-        gfx_text(4, 36, s, C_DIM);
-        if (!strcmp_(update_found(), fw_version)) {
-            gfx_text(4, 46, "SAME AS RUNNING", C_YELLOW);
+        gfx_text(4, 38, "PUT APP OR APP.* IN", C_DIM);
+        gfx_text(4, 48, "THE CARD'S ROOT", C_DIM);
+    } else {
+        char n[24];
+
+        gfx_text(4, 16, "FILE", C_DIM);
+        char *e = put_uint(s, (unsigned)update_selected() + 1, 1);
+
+        *e++ = '/';
+        put_uint(e, (unsigned)update_files(), 1);
+        gfx_text_right(124, 16, s, C_DIM);
+        copy_n(n, update_file(update_selected()), 20);
+        gfx_text_box(4, 26, n, C_BLACK, C_WHITE);
+        if (st == UPD_SCANNING) {
+            sw_bar(42, update_percent(), C_DIM);
+        } else {
+            const char *b = ver_split(s, update_found(), 19);
+
+            if (st == UPD_FAILED) {
+                gfx_text(4, 40, "INSTALL FAILED", C_RED);
+            } else {
+                gfx_text(4, 40, s, update_kind() == APP_UNKNOWN ? C_YELLOW : C_WHITE);
+            }
+            if (st == UPD_BAD || st == UPD_FAILED) {
+                gfx_text(4, 50, update_error ? update_error : "", st == UPD_BAD ? C_RED : C_WHITE);
+            }
+            if (st == UPD_BAD) {
+                put_uint(s, update_size(), 1);
+                cat(s, " BYTES");
+                gfx_text(4, 60, s, C_DIM);
+            }
+            if (st == UPD_BAD || st == UPD_FAILED) {
+                gfx_text(4, 70, update_error && !strcmp_(update_error, "CHECK THE BOOT CARD") ?
+                         "BOOT CARD STATE UNKNOWN" : "BOOT CARD UNCHANGED", C_DIM);
+            } else if (st == UPD_FOUND) {
+                int y = 50;
+
+                if (b[0]) {
+                    build_tag(y, b);
+                    y += 10;
+                }
+                put_uint(s, update_size(), 1);
+                cat(s, " BYTES");
+                gfx_text(4, y, s, C_DIM);
+                y += 10;
+                if (!strcmp_(update_found(), fw_version)) {
+                    gfx_text(4, y, "SAME AS RUNNING", C_YELLOW);
+                    y += 10;
+                }
+                if (storage_changed_count()) {
+                    put_uint(s, (unsigned)storage_changed_count(), 1);
+                    cat(s, " UNSAVED PRESETS");
+                    gfx_text(4, y, s, C_YELLOW);
+                }
+            }
         }
     }
-    gfx_text(4, 64, "RUNNING", C_DIM);
-    build_tag(64, ver_split(s, fw_version, 19));
-    gfx_text(4, 74, s, C_WHITE);
-    if (st == UPD_FOUND && storage_changed_count()) {
-        put_uint(s, (unsigned)storage_changed_count(), 1);
-        cat(s, " UNSAVED PRESETS");
-        gfx_text(4, 90, s, C_YELLOW);
-    }
-    gfx_text_right(127, 117, st == UPD_FOUND ? "CLICK: INSTALL" : "CLICK: LOOK AGAIN", C_FAINT);
+    gfx_text(4, 90, "RUNNING", C_DIM);
+    build_tag(90, ver_split(s, fw_version, 19));
+    gfx_text(4, 100, s, C_WHITE);
+    gfx_text_right(127, 117, st == UPD_FOUND ? "CLICK: INSTALL" : st == UPD_SCANNING ? "" : "CLICK: LOOK AGAIN", C_FAINT);
 }
 
 /* ---- CALIBRATE: stock's cal.bin as a scrolling table; edits are live,
@@ -9636,13 +11298,16 @@ static void pop_label(char *s, int v)
 
     if (f->list == L_REVERB || f->list == L_RVPROG) {
         rv_label(s, v);
-    } else if (f->list == L_MACHINE) {
+    } else if (f->list == L_SOURCE) {
         s[0] = 0;
-        cat(s, v == -3 ? "../" : v == POP_OFF ? "OFF" : pop.mlevel == 1 ? (v ? families[v - 1].name : "SAMPLE") : machine_name(v));
+        cat(s, v == -4 ? "" : v == -3 ? "SWITCH..." : v == POP_OFF ? "OFF" : v == POP_DEL ? "- -" :
+            pop.mlevel == 1 ? (v ? families[v - 1].name : "SAMPLE") : machine_name(v));
     } else if (f->list == L_SAMPLE && v >= 0 && samples_valid(SMP_INDEX(v))) {
         copy_n(s, samples[SMP_INDEX(v)].name, 62);
         strip_wav(s);
-        cat_side(s, v);
+        if (!pop_wave()) {
+            cat_side(s, v);
+        }
     } else if (f->labels) {
         s[0] = 0;
         cat(s, f->labels[v]);
@@ -9654,17 +11319,17 @@ static void pop_label(char *s, int v)
 static void draw_pick_full(void)
 {
     char s[64], t[8] = "CH";
-    int rows = 10, top = pop.idx - rows / 2, sample = pop.ref.f->list == L_SAMPLE, rv = pop.ref.f->list == L_REVERB || pop.ref.f->list == L_RVPROG;
-    int ch = pop.ref.arg / (sample ? ZONES : 1);
+    int rows = 10, top = pop.idx - rows / 2, sample = pop.ref.f->list == L_SAMPLE;
+    int rv = pop.ref.f->list == L_REVERB || pop.ref.f->list == L_RVPROG, src = pop.ref.f->list == L_SOURCE;
+    int wave = pop_wave(), ch = wave ? sel : pop.ref.arg / (sample || src ? ZONES : 1);
 
     gfx_rect(0, 0, 128, 128, C_BLACK);
     gfx_title(0, 2,
-              sample ? "SAMPLE" : pop.ref.f->list == L_RVPROG ? "PROGRAM" : rv ? (pop.ref.f == &f_rvunit ? "REVERB UNIT" : rv_units[rv_unit_now()].name) :
-              pop.mlevel == 1 ? "VOICE" : families[pop.mfam].name,
-              !sample && pop.mlevel == 1 ? C_DIM : C_TITLE);
+              wave ? "WAVE FILE" : sample ? "SAMPLE" : src ? "SOURCE" : pop.ref.f->list == L_RVPROG ? "PROGRAM" :
+              pop.ref.f == &f_rvunit ? "REVERB UNIT" : rv_units[rv_unit_now()].name, C_TITLE);
     t[2] = (char)('1' + ch);
     t[3] = 0;
-    if (pop.ref.f == &f_zsmp) {
+    if (pop.ref.f == &f_zsmp || src) {
         memcpy(t + 3, " Z", 2);
         t[5] = (char)('1' + pop.ref.arg % ZONES);
         t[6] = 0;
@@ -9680,7 +11345,12 @@ static void draw_pick_full(void)
         pop_label(s, v);
         list_row(0, 128, 5, 18 + (i - top) * 10, s, v == -3 ? C_DIM : C_WHITE, i == pop.idx, v == pop.orig, pop.moved_at);
     }
-    if (sample || (!rv && pop.mlevel == 2)) {
+    if (src && pop.mlevel == 1) {
+        memcpy(s, "ZONE ", 6);
+        s[5] = (char)('1' + pop.ref.arg % ZONES);
+        s[6] = 0;
+        gfx_text(0, 120, s, C_FAINT);
+    } else if ((sample && !wave) || (src && pop.mlevel == 2)) {
         gfx_text(0, 120, pref_auto_audition ? "AUDITION ON" : "AUDITION OFF", C_FAINT);
     }
 }
@@ -9728,7 +11398,7 @@ static void draw_popup(void)
     char s[24];
     int list = pop.ref.f->list, cell_w;
 
-    if (list == L_SAMPLE || list == L_MACHINE || list == L_REVERB || list == L_RVPROG) {
+    if (list == L_SAMPLE || list == L_SOURCE || list == L_REVERB || list == L_RVPROG) {
         draw_pick_full();
         return;
     }
@@ -9765,23 +11435,15 @@ void ui_draw(void)
     switch (page) {
     case P_HOME: draw_home(); break;
     case P_CHANNELS: draw_channels(); break;
-    case P_MACHINE: draw_machine(); break;
-    case P_MACHINE_CV: draw_machine_cv(); break;
     case P_SPOS: draw_pos(0); break;
     case P_LPOS: draw_pos(1); break;
     case P_ZONES: draw_zones(); break;
+    case P_ZSETUP: draw_zsetup(); break;
+    case P_WAVES: draw_waves(); break;
     case P_PITCH:
-        if (is_sampler(sel)) {
-            draw_pitch_s();
-            break;
-        }
         draw_mpage("PITCH", TAG_PITCH, own_pitch);
         break;
     case P_LEVEL:
-        if (is_sampler(sel)) {
-            draw_level_s();
-            break;
-        }
         draw_mpage("LEVEL", TAG_LEVEL, own_level);
         break;
     case P_PANMIX:
@@ -9791,23 +11453,19 @@ void ui_draw(void)
         }
         draw_header("PAN/MIX");
         draw_channel_column();
-        param_block(18, D_PAN, "PAN");
+        param_block(18, D_PAN, "PAN", C_TITLE);
         if (sr_note(54)) {
             break;
         }
-        param_block(54, D_MIX, "MIX LEVEL");
+        param_block(54, D_MIX, "MIX LEVEL", C_TITLE);
         field(0, 65, &f_fader, 0, 127);
         gfx_title(12, 92, "IN MIX", C_TITLE);
         field(70, 92, &f_mix_on, sel, 0);
         break;
     case P_MUTATE:
-        if (is_sampler(sel)) {
-            draw_mutate_s();
-            break;
-        }
         draw_mpage("MUTATE", TAG_TIMBRE, own_mutate);
         break;
-    case P_ENVELOPE: is_sampler(sel) ? draw_env_s() : (void)draw_mpage("ENVELOPE", TAG_ENV, own_env); break;
+    case P_ENVELOPE: draw_mpage("ENVELOPE", TAG_ENV, own_env); break;
     case P_EQ: draw_eq(); break;
     case P_EQCV: draw_eqcv(); break;
     case P_FILTER: draw_filter(); break;
@@ -9820,10 +11478,6 @@ void ui_draw(void)
     case P_GRAINCV: draw_graincv(); break;
     case P_TLOCK: draw_tlock(); break;
     case P_PHASE:
-        if (is_sampler(sel)) {
-            draw_phase_s();
-            break;
-        }
         draw_mod_page();
         break;
     case P_SAMPLER_ONLY: draw_sampler_only(); break;
@@ -9859,7 +11513,7 @@ void ui_draw(void)
     {
         int pc = preset_param_channel(sel);
         leds_modes(preset.ch[pc].s.play_mode,
-                   is_sampler(pc) ? preset.ch[pc].s.loop_mode : LOOP_OFF);
+                   chan_sampler(pc) ? preset.ch[pc].s.loop_mode : LOOP_OFF);
     }
     {
         static int nomem_seen;
@@ -9929,7 +11583,7 @@ void ui_copy_selftest(void)
 
     samples_reset("COPYTEST", 0);
     si = samples_add("TEST LOOP.WAV", 0);
-    c->machine = 0;
+    preset_set_machine(c, 0);
     c->s.zone[0].smp = (uint16_t)(si + 1);
     c->s.zone[0].beats = 3;
     c->eq.on = 1;
@@ -9983,6 +11637,27 @@ void ui_copy_selftest(void)
     ct_check("to channel 1: fx carried, mode Master",
              ct_fx_same(&preset.ch[0], c) && preset.ch[0].mode == MODE_MASTER && ct_mix_same(mix_now(), 0, 2));
     preset.ch[2].mode = MODE_MASTER;
+
+    preset.ch[0].s.zone[0].beats = 0;
+    preset.ch[1].mode = MODE_STEREO;
+    preset.ch[1].s.zone[0] = preset.ch[0].s.zone[0];
+    zone_defaults(&preset.ch[1].s.zone[1]);
+    copy_dst = 0;
+    copy_chan_done(2);
+    ct_check("to a master: its mirrored right zone follows the new source",
+             preset.ch[1].s.zone[0].beats == 3 && preset.ch[1].s.zone[0].smp == (uint16_t)(si + 1) &&
+             zones_count(&preset.ch[1].s) == 1);
+    preset.ch[0].s.zone[1] = preset.ch[0].s.zone[0];
+    preset.ch[0].s.zone[1].beats = 5;
+    preset.ch[0].s.zone[0].minv = 0;
+    preset.ch[0].s.zone[1].minv = -500;
+    zone_follow(&preset.ch[1].s.zone[0], &preset.ch[0].s.zone[0], 0);
+    zone_follow(&preset.ch[1].s.zone[1], &preset.ch[0].s.zone[1], 0);
+    copy_dst = 0;
+    copy_chan_done(2);
+    ct_check("to a master with fewer zones: its mirrored right zones past the end go",
+             zone_count(0) == 1 && zones_count(&preset.ch[1].s) == 1);
+    preset.ch[1].mode = MODE_MASTER;
 
     n = yml_write(&preset, 0, 1, yml, sizeof(yml));
     ct_check("saved and read back", n > 0 && yml_parse(yml, (size_t)n, &back, 0) == YML_OK &&

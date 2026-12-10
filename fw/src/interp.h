@@ -57,7 +57,7 @@ static inline int interp_kernel(int x, uint32_t step)
 /* One output at position q relative to x, kernel k. */
 float interp_at(const int32_t *x, int64_t q, int k);
 
-#define INTERP_SLOTS    8
+#define INTERP_SLOTS    72      /* CHANNELS * (ZONES + 1): a shared voice and a zone instance each */
 #define INTERP_SPAN_MAX (32 * 64)
 
 /* n outputs at positions q[f], kernels k[f]; slot (one per voice) keeps a

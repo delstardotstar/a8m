@@ -2,16 +2,21 @@
 // GND-NS: the sound, a module any engine can hold (docs/VOICES.md).
 #include <opxy/audio.hpp>
 #include "md_dsp.hpp"
+#include "mdkit_laws.h"
 
 // White noise in the manner of the Machinedrum's GND-NS, written from scratch
-// in fixed point and fitted to it (reference/fit_gnd.py). The control:
+// in fixed point. The control:
 //   DEC
-// DEC is the level's decay, as GND-SN's: silent at 0, 214 ms at 64, held from 112.
+// DEC is the level's decay, as GND-SN's: a 0.5 ms tick at 0, 216 ms at 64, 82 s at 127.
+// The noise is the Machinedrum's: s(n+1) = s(n) + s(n-1) modulo 2^24 from (0, 1),
+// seeded once per voice and not by hit. A Stereo/Right voice (nonzero salt) starts
+// further along so a pair's noise decorrelates.
 namespace md {
 namespace gnd_ns {
 struct State {
     i32 level;      // amplitude envelope, Q31
-    u32 seed;
+    u32 previous, current;  // two terms, each a multiple of 256: the 24-bit sum's low bits are Q31
+    u32 seeded;
     u32 fresh;      // a note has started and render has not yet run
 };
 namespace {
@@ -19,10 +24,12 @@ using md::multiply;
 
 enum { DEC };
 
-// DEC as -60 dB times, Q16 log2 samples at the controls 0, 16, ..., 127 (GND-SN's, but silent at 0).
-const i32 dec_times[9] = {262144, 527565, 625869, 745144, 865075, 945684, 1148846, 1311375, 1311375};
 // The level: the Machinedrum's -19 dB RMS, 2 dB up as the TRX machines are.
 const i32 level = 0x1e523b24;
+// The first terms grow from 1, so the Machinedrum's first hit after assignment fades
+// in and is near silent at short DEC. Seeding skips this many terms: the smallest
+// for which a DEC 0 first hit is within 0.5 dB of later hits' mean energy.
+const unsigned warmup = 31;
 }
 
 inline void trigger(State& voice, Common&) {
@@ -30,19 +37,34 @@ inline void trigger(State& voice, Common&) {
 }
 inline void reset(State& voice, Common& shared, u32 owner) {
     voice.level = 0;
-    voice.seed = 0x9e3779b9u * owner;
+    if (!voice.seeded) {
+        voice.seeded = 1;
+        voice.previous = 0;
+        voice.current = 256;
+        // owner is the salt here: seeding runs in init, before any hit counts.
+        const unsigned skip = warmup + (owner ? 64 + owner % 4001 : 0);
+        for (unsigned i = 0; i != skip; ++i) {
+            const u32 next = voice.previous + voice.current;
+            voice.previous = voice.current;
+            voice.current = next;
+        }
+    }
     trigger(voice, shared);
     voice.fresh = 0;
 }
 
 inline void render(State& voice, Common&, opxy::Output output, const i32* parameters, opxy::Pitch) {
-    const i32 decay_step = md::decay(md::table9(dec_times, parameters[DEC]));
+    const i32 decay_step =
+        static_cast<i32>(mdkit_law_decay[4 * (static_cast<u32>(md::positive(parameters[DEC])) >> 24)] << 8);
     if (voice.fresh) {
-        voice.level = parameters[DEC] > 0 ? md::one : 0;
+        voice.level = 0x7ffcb900;
         voice.fresh = 0;
     }
     for (unsigned i = 0; i != opxy::block_frames; ++i) {
-        output[i] = md::finish(multiply(md::noise(voice.seed), multiply(voice.level, level)));
+        const u32 next = voice.previous + voice.current;
+        voice.previous = voice.current;
+        voice.current = next;
+        output[i] = md::finish(multiply(static_cast<i32>(next), multiply(voice.level, level)));
         voice.level = multiply(voice.level, decay_step);
     }
 }

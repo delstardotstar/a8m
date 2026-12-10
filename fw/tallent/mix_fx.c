@@ -651,11 +651,11 @@ void mix_fx_update(void) { dirty = 1; }
 
 static s32 clamp32(s32 v, s32 low, s32 high) { return v < low ? low : v > high ? high : v; }
 /* A setting moved by its route: at +100, 5 V crosses the whole range. */
-static s32 routed(u32 base, const struct mix_route *r, s32 input, s32 low, s32 high)
+static s32 routed(u32 base, const struct mix_route *r, s32 input, s32 low, s32 high, u32 channel)
 {
     s32 v = (s32)base;
     if (input >= 0 && r->amount)
-        v += r->amount * ((volatile s16 *)ta_cv_counts)[input] / AMOUNT_FULL * (high - low) / CV_FULL_SCALE;
+        v += r->amount * ((volatile s16 *)ta_cv_counts)[input + (channel < 8 && (ta_hold_on >> channel & 1) ? TA_HOLD_ROW(channel) : 0)] / AMOUNT_FULL * (high - low) / CV_FULL_SCALE;
     return clamp32(v, low, high);
 }
 static inline s32 glide(s32 at, s32 target) { return at + ((target - at) >> GLIDE_SHIFT); }
@@ -680,22 +680,22 @@ static void control(void)
     for (u32 c = 1; c < MIX_CHANNELS; ++c) pair_right[c] = (u8)ta_pair_right(c);
     lanes_stale = 1;
     const struct mix_route *r = m->bus_route;
-    u32 decay = (u32)routed(m->reverb_decay, &r[MIX_ROUTE_REVERB_DECAY], bus_input[MIX_ROUTE_REVERB_DECAY], MIX_DECAY_MIN, MIX_DECAY_MAX);
-    u32 damp = (u32)routed(m->reverb_damp, &r[MIX_ROUTE_REVERB_DAMP], bus_input[MIX_ROUTE_REVERB_DAMP], 0, MIX_PERCENT_MAX);
+    u32 decay = (u32)routed(m->reverb_decay, &r[MIX_ROUTE_REVERB_DECAY], bus_input[MIX_ROUTE_REVERB_DECAY], MIX_DECAY_MIN, MIX_DECAY_MAX, 8);
+    u32 damp = (u32)routed(m->reverb_damp, &r[MIX_ROUTE_REVERB_DAMP], bus_input[MIX_ROUTE_REVERB_DAMP], 0, MIX_PERCENT_MAX, 8);
     if (decay != decay_now || damp != damp_now) { decay_now = decay; damp_now = damp; reverb_update(decay, damp); }
-    reverb_level_target = routed(m->reverb_level, &r[MIX_ROUTE_REVERB_LEVEL], bus_input[MIX_ROUTE_REVERB_LEVEL], 0, MIX_PERCENT_MAX) * PERCENT_Q15;
-    delay_level_target = routed(m->delay_level, &r[MIX_ROUTE_DELAY_LEVEL], bus_input[MIX_ROUTE_DELAY_LEVEL], 0, MIX_PERCENT_MAX) * PERCENT_Q15;
-    feedback_target = routed(m->delay_feedback, &r[MIX_ROUTE_DELAY_FEEDBACK], bus_input[MIX_ROUTE_DELAY_FEEDBACK], 0, MIX_FEEDBACK_MAX) * PERCENT_Q15;
-    u32 low = (u32)routed(m->delay_low, &r[MIX_ROUTE_DELAY_LOW], bus_input[MIX_ROUTE_DELAY_LOW], 0, MIX_FILTER_STEPS - 1);
-    u32 high = (u32)routed(m->delay_high, &r[MIX_ROUTE_DELAY_HIGH], bus_input[MIX_ROUTE_DELAY_HIGH], 0, MIX_FILTER_STEPS - 1);
+    reverb_level_target = routed(m->reverb_level, &r[MIX_ROUTE_REVERB_LEVEL], bus_input[MIX_ROUTE_REVERB_LEVEL], 0, MIX_PERCENT_MAX, 8) * PERCENT_Q15;
+    delay_level_target = routed(m->delay_level, &r[MIX_ROUTE_DELAY_LEVEL], bus_input[MIX_ROUTE_DELAY_LEVEL], 0, MIX_PERCENT_MAX, 8) * PERCENT_Q15;
+    feedback_target = routed(m->delay_feedback, &r[MIX_ROUTE_DELAY_FEEDBACK], bus_input[MIX_ROUTE_DELAY_FEEDBACK], 0, MIX_FEEDBACK_MAX, 8) * PERCENT_Q15;
+    u32 low = (u32)routed(m->delay_low, &r[MIX_ROUTE_DELAY_LOW], bus_input[MIX_ROUTE_DELAY_LOW], 0, MIX_FILTER_STEPS - 1, 8);
+    u32 high = (u32)routed(m->delay_high, &r[MIX_ROUTE_DELAY_HIGH], bus_input[MIX_ROUTE_DELAY_HIGH], 0, MIX_FILTER_STEPS - 1, 8);
     low_coef = mix_low_cut_coef[low];
     high_coef = mix_high_cut_coef[high];
-    u32 rate = (u32)routed(m->chorus_rate, &r[MIX_ROUTE_CHORUS_RATE], bus_input[MIX_ROUTE_CHORUS_RATE], 0, MIX_PERCENT_MAX);
-    u32 depth = (u32)routed(m->chorus_depth, &r[MIX_ROUTE_CHORUS_DEPTH], bus_input[MIX_ROUTE_CHORUS_DEPTH], 0, MIX_PERCENT_MAX);
+    u32 rate = (u32)routed(m->chorus_rate, &r[MIX_ROUTE_CHORUS_RATE], bus_input[MIX_ROUTE_CHORUS_RATE], 0, MIX_PERCENT_MAX, 8);
+    u32 depth = (u32)routed(m->chorus_depth, &r[MIX_ROUTE_CHORUS_DEPTH], bus_input[MIX_ROUTE_CHORUS_DEPTH], 0, MIX_PERCENT_MAX, 8);
     chorus_step = (u32)(((u64)CHORUS_RATE_LOW * (u32)exp2_q24((s32)((s64)CHORUS_RATE_OCTAVES * rate / MIX_PERCENT_MAX))) >> 24);
     chorus_depth_q8 = depth * CHORUS_DEPTH_MAX * 256u / MIX_PERCENT_MAX;
     gated_scale_q8 = decay * GATE_MS_PER_TENTH * 256u / GATE_BASE_MS;
-    u32 division = (u32)routed(m->delay_division, &r[MIX_ROUTE_DELAY_TIME], bus_input[MIX_ROUTE_DELAY_TIME], 0, MIX_DIVISIONS - 1);
+    u32 division = (u32)routed(m->delay_division, &r[MIX_ROUTE_DELAY_TIME], bus_input[MIX_ROUTE_DELAY_TIME], 0, MIX_DIVISIONS - 1, 8);
     if (division != division_now) { division_now = division; delay_target(); }
 }
 
@@ -908,9 +908,9 @@ static void sends_targets(void)
     for (u32 c = 0; c < MIX_CHANNELS; ++c) {
         const struct mix_route *route = m->send_route[c];
         send_target[c][MIX_ROUTE_REVERB_SEND] = routed(m->reverb_send[c], &route[MIX_ROUTE_REVERB_SEND],
-            send_input[c][MIX_ROUTE_REVERB_SEND], 0, MIX_PERCENT_MAX) * PERCENT_Q15;
+            send_input[c][MIX_ROUTE_REVERB_SEND], 0, MIX_PERCENT_MAX, c) * PERCENT_Q15;
         send_target[c][MIX_ROUTE_DELAY_SEND] = routed(m->delay_send[c], &route[MIX_ROUTE_DELAY_SEND],
-            send_input[c][MIX_ROUTE_DELAY_SEND], 0, MIX_PERCENT_MAX) * PERCENT_Q15;
+            send_input[c][MIX_ROUTE_DELAY_SEND], 0, MIX_PERCENT_MAX, c) * PERCENT_Q15;
     }
 }
 /* The block's sends, Q31 (upstream: one frame at a time, each level

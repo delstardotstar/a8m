@@ -7,6 +7,7 @@
 #ifndef MDKIT_EFM_BD_H
 #define MDKIT_EFM_BD_H
 #include "mdkit_voice.h"
+#include <stdint.h>
 
 /* Control indices in the stock 0..127 knob order (also the browser order). */
 enum {
@@ -16,10 +17,13 @@ enum {
 };
 
 typedef struct mdkit_efm_bd {
-    mdkit_control_clock clock;   /* smoothed/latched 0..127 control values */
-    unsigned pos;             /* intra-block sample position, 0..31   */
-    double ph1, ph2, mod;     /* phases, 32768.0 == one sine cycle    */
-    double op1, op2, fb;      /* operator/feedback envelopes (fraction)*/
+    mdkit_control_clock clock;
+    unsigned pos;
+    uint32_t slot[9];
+    uint32_t fb, op1_out, op2_out;
+    uint64_t acc1, acc2, acc3;
+    uint32_t block[32];
+    unsigned have_block;
 } mdkit_efm_bd;
 
 extern const mdkit_voice mdkit_voice_efm_bd;

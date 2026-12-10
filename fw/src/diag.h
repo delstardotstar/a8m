@@ -2,6 +2,7 @@
 #define DIAG_H_INCLUDED
 
 #include <stdint.h>
+#include "appid.h"
 
 /* Boot progress on three LEDs, for hardware bring-up without a display:
  * bit 0 = Play Mode 1 SHOT, bit 1 = Play Mode GATED, bit 2 = Loop Mode red.
@@ -22,10 +23,6 @@ void diag_init(void);
 /* Checks the image CRC written by tools/mkapp.py; on mismatch flashes
  * 1 SHOT and Loop Mode alternately and stops. */
 void diag_check_image(void);
-/* That check block, the last bytes of an image's payload: the magic first,
- * the CRC-32 of everything before it last. */
-#define IMAGE_CHECK_MAGIC   0x4b434d41u     /* "AMCK" */
-#define IMAGE_CHECK_BYTES   (4u * (2u + 4096u) + 512u + 4u)
 /* Bring-up sub-step code on the LEDs (no stage bookkeeping). */
 void diag_step(unsigned code);
 /* Watchdog: DMTimer3 every 50 ms as a normal IRQ: if diag_alive() isn't

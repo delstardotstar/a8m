@@ -457,6 +457,13 @@ static int16_t *q_of(int in)
 const float *cv_frames(int in)
 {
     float *o = frames_buf[in];
+#ifdef PROFILE_CVFRAMES
+    /* profile CV waves: every frame of a block at the input's block voltage */
+    for (int f = 0; f < AUDIO_BLOCK; f++) {
+        o[f] = cv_volts[in];
+    }
+    return o;
+#endif
     int k = in / 3 & 3;
     const int16_t *q = q_of(in) - k;
 

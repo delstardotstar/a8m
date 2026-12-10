@@ -2,6 +2,7 @@
  * mdkit_efm_xt.c - EFM-XT standalone voice
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include <stdint.h>
 #include "mdkit_efm_xt.h"
 
@@ -163,37 +164,18 @@ static void xt_build_tables(mdkit_efm_xt *s)
         s->pitch[i] = (uint32_t)rounded & MDKIT_MASK24;
     }
 
-    /* XT indexes 147..472 for the three decay controls. A quartic in log2
-     * space reproduces that range; the maximum construction error is 3 LSB
-     * (3.6e-7 full scale). */
-    static const double coef[5] = {
-        16.258757166429874, -10.962508469179383, -0.13655240034698993,
-        0.1686017208429095, -0.07423915973346736
-    };
-    for (unsigned i = 0; i < 326; ++i) {
-        const double x = (double)i / 325.0;
-        double exponent = coef[4];
-        exponent = exponent * x + coef[3];
-        exponent = exponent * x + coef[2];
-        exponent = exponent * x + coef[1];
-        exponent = exponent * x + coef[0];
-        const double delta = mdkit_exp2(exponent);
-        const long long rounded = (long long)(delta + 0.5);
-        s->decay[i] = (UINT32_C(0x800000) - (uint32_t)rounded) & MDKIT_MASK24;
-    }
+    for (unsigned i = 0; i < 326; ++i) s->decay[i] = mdkit_law_decay[147 + i];
 }
 
-static uint32_t xt_ptch(const mdkit_efm_xt *s, unsigned knob)
+static uint32_t xt_ptch(const mdkit_efm_xt *s, unsigned lane)
 {
-    const uint32_t raw = knob * 128u;
-    const uint32_t q = raw >> 6;
+    const uint32_t q = lane >> 6;
     return s->pitch[q & 127u] << ((q >> 7) + 2u);
 }
 
-static uint32_t xt_decay(const mdkit_efm_xt *s, unsigned knob, unsigned rate)
+static uint32_t xt_decay(const mdkit_efm_xt *s, unsigned lane, unsigned rate)
 {
-    const uint32_t raw = knob * 128u;
-    const unsigned index = 147u + ((raw * rate) >> 12);
+    const unsigned index = 147u + ((lane * rate) >> 12);
     return s->decay[index - 147u] & MDKIT_MASK24;
 }
 
@@ -213,11 +195,22 @@ static void efm_clock_seed(mdkit_control_clock *c, unsigned count,
     c->pending_valid = 0;
 }
 
+/* Lanes hold lane/128 (14-bit lanes, exact in float). Before the first
+ * render a control latches: it starts at its value instead of gliding. */
+static void efm_clock_latch(mdkit_control_clock *c)
+{
+    for (unsigned i = 0; i < c->count; ++i)
+        c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    c->pending_valid = 0;
+}
+
 static void efm_clock_target(mdkit_control_clock *c, unsigned index,
                             unsigned value)
 {
     if (index < c->count)
         c->target[index] = (float)(value > 127u ? 127u : value);
+    if (!c->block)
+        efm_clock_latch(c);
 }
 
 static void efm_clock_boundary(mdkit_control_clock *c)
@@ -229,7 +222,7 @@ static void efm_clock_boundary(mdkit_control_clock *c)
     if (c->block == c->next_update) {
         for (unsigned i = 0; i < c->count; ++i) {
             c->pending[i] = c->raw[i];
-            c->raw[i] = (3.0f * c->raw[i] + c->target[i]) * 0.25f;
+            c->raw[i] = (float)((3u * (uint32_t)(128.0f * c->raw[i]) + 128u * (uint32_t)c->target[i]) / 4u) / 128.0f;
         }
         c->pending_valid = 1;
         c->publish_block = c->block + 1;
@@ -324,29 +317,34 @@ static void xt_tail(const uint32_t in[32], uint32_t out[32], uint32_t coef,
     *delay = previous;
 }
 
+static uint32_t xt_ramp_level(float ramp)
+{
+    return (UINT32_C(0xf00000) + ((unsigned)(128.0f * ramp) << 9)) & MDKIT_MASK24;
+}
+
 static void xt_build_slots(const mdkit_efm_xt *s, const float k[MDKIT_EFM_XT_CONTROLS],
                            uint32_t y[9])
 {
-    const unsigned ptch = (unsigned)k[MDKIT_EFM_XT_PTCH] & 127u;
-    const unsigned dec  = (unsigned)k[MDKIT_EFM_XT_DEC] & 127u;
-    const unsigned rdec = (unsigned)k[MDKIT_EFM_XT_RDEC] & 127u;
-    const unsigned mdec = (unsigned)k[MDKIT_EFM_XT_MDEC] & 127u;
+    const unsigned ptch = (unsigned)(128.0f * k[MDKIT_EFM_XT_PTCH]);
+    const unsigned dec  = (unsigned)(128.0f * k[MDKIT_EFM_XT_DEC]);
+    const unsigned rdec = (unsigned)(128.0f * k[MDKIT_EFM_XT_RDEC]);
+    const unsigned mdec = (unsigned)(128.0f * k[MDKIT_EFM_XT_MDEC]);
 
     y[1] = xt_ptch(s, ptch);
     y[2] = xt_decay(s, dec, 70u);
-    y[3] = ((unsigned)k[MDKIT_EFM_XT_MFRQ] << 16);
+    y[3] = ((unsigned)(128.0f * k[MDKIT_EFM_XT_MFRQ]) << 9);
     if (y[3] < UINT32_C(0x10000)) y[3] = UINT32_C(0x10000);
-    y[4] = ((unsigned)k[MDKIT_EFM_XT_MOD] << 16);
+    y[4] = ((unsigned)(128.0f * k[MDKIT_EFM_XT_MOD]) << 9);
     y[5] = xt_decay(s, mdec, 82u);
     y[6] = UINT32_C(0x7a1200);
-    y[7] = ((UINT32_C(0xf00000) + ((unsigned)k[MDKIT_EFM_XT_RAMP] << 16))) & MDKIT_MASK24;
+    y[7] = xt_ramp_level(k[MDKIT_EFM_XT_RAMP]);
     y[8] = xt_decay(s, rdec, 75u);
 }
 
 /* ---- Default controls --------------------------------------------------- */
 
 static const unsigned char mdkit_efm_xt_defaults[MDKIT_EFM_XT_CONTROLS] = {
-    25, 50, 127, 111, 5, 4, 79, 0
+    64, 64, 38, 87, 48, 84, 55, 127
 };
 
 static void mdkit_efm_xt_init(void *state)
@@ -372,15 +370,17 @@ static void mdkit_efm_xt_set_control(void *state, unsigned index, unsigned value
 static void mdkit_efm_xt_trigger(void *state)
 {
     mdkit_efm_xt *s = (mdkit_efm_xt *)state;
-    s->fb      = s->slot[7];
-    s->op2_out = UINT32_C(0x400000) + s->op2_out;
+    s->fb      = xt_ramp_level(s->clock.current[MDKIT_EFM_XT_RAMP]);
+    s->op2_out = mdkit_acc_to_word(mdkit_add(mdkit_from24(0x400000u), mdkit_from24(s->op2_out)));
+    s->tail_hist = s->tail_delay = 0;
     s->op1_out = UINT32_C(0x7fffff);
-    const uint32_t clic_phase = ((unsigned)s->clock.current[MDKIT_EFM_XT_CLIC] << 6) &
+    const uint32_t clic_phase = ((unsigned)(128.0f * s->clock.current[MDKIT_EFM_XT_CLIC]) >> 1) &
                                 MDKIT_MASK24;
     s->acc1 = mdkit_pack48(clic_phase & MDKIT_MASK24, 0);
     s->acc2 = mdkit_pack48(clic_phase & MDKIT_MASK24, 0);
     s->acc3 = 0;
     s->have_block = 0;
+    s->pos = 0;
 }
 
 static void mdkit_efm_xt_render(void *state, float *out, unsigned frames)
@@ -416,9 +416,18 @@ static const char *const mdkit_efm_xt_control_names[MDKIT_EFM_XT_CONTROLS] = {
     "PTCH", "DEC", "RAMP", "RDEC", "MOD", "MFRQ", "MDEC", "CLIC"
 };
 
+static void efm_latch(void *state)
+{
+    efm_clock_latch(&((mdkit_efm_xt *)state)->clock);
+}
+
+static void efm_idle(void *state, unsigned blocks)
+{
+    mdkit_efm_xt *s = (mdkit_efm_xt *)state;
+    while (blocks--)
+        efm_clock_boundary(&s->clock);
+}
+
 const mdkit_voice mdkit_voice_efm_xt = {
-    "EFM-XT", 34u, MDKIT_EFM_XT_CONTROLS, mdkit_efm_xt_control_names,
-    sizeof(mdkit_efm_xt),
-    mdkit_efm_xt_init, mdkit_efm_xt_set_control, mdkit_efm_xt_trigger,
-    mdkit_efm_xt_render, mdkit_efm_xt_defaults
+    "EFM-XT", 34u, MDKIT_EFM_XT_CONTROLS, mdkit_efm_xt_control_names, sizeof(mdkit_efm_xt), mdkit_efm_xt_init, mdkit_efm_xt_set_control, mdkit_efm_xt_trigger, mdkit_efm_xt_render, mdkit_efm_xt_defaults, efm_idle, efm_latch
 };

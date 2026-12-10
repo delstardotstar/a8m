@@ -2,6 +2,7 @@
  * mdkit_efm_sd.c - EFM-SD standalone voice
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "mdkit_efm_sd.h"
@@ -127,45 +128,25 @@ static __attribute__((unused)) uint32_t mdkit_logpoly(const double *c,unsigned d
     return (uint32_t)(long long)(v+0.5)&MDKIT_MASK24;
 }
 
-static const double mdkit_decay_lo[4] = {
-    16.2587772550628955,-1.65240088787418893,
-    -0.00404324436830615259,0.000986419366542184073};
-static const double mdkit_decay_mid[4] = {
-    14.5695368124188676,-5.1434733494674223,
-    -0.00676881681461822659,0.00248508759982288534};
-static const double mdkit_decay_hi[4] = {
-    9.38745457862932398,-4.26718908320820933,
-    0.00385140734226158653,-0.00582524258210295829};
-static const double mdkit_decay_end[4] = {
-    5.08388492206188403,-1.11841448721353331,
-    0.0978243040805674563,-0.0695259770934334581};
 
 static __attribute__((unused)) uint32_t mdkit_decay_index(unsigned index)
-{
-    if(index<=196u)
-        return (UINT32_C(0x800000)-mdkit_logpoly(mdkit_decay_lo,3,((double)index-147.0)/49.0))&MDKIT_MASK24;
-    if(index<=349u)
-        return (UINT32_C(0x800000)-mdkit_logpoly(mdkit_decay_mid,3,(double)(index-197u)/152.0))&MDKIT_MASK24;
-    if(index<=476u)
-        return (UINT32_C(0x800000)-mdkit_logpoly(mdkit_decay_hi,3,(double)(index-350u)/126.0))&MDKIT_MASK24;
-    return (UINT32_C(0x800000)-mdkit_logpoly(mdkit_decay_end,3,(double)(index-477u)/32.0))&MDKIT_MASK24;
-}
-static __attribute__((unused)) uint32_t mdkit_decay_rate(unsigned knob,unsigned rate)
-{ return mdkit_decay_index(147u+(((uint32_t)knob*128u*rate)>>12)); }
+{ return mdkit_law_decay[index]; }
+static __attribute__((unused)) uint32_t mdkit_decay_rate(unsigned lane,unsigned rate)
+{ return mdkit_decay_index(147u+((lane*rate)>>12)); }
 
 static __attribute__((unused)) uint32_t mdkit_pitch_poly(const double *c,unsigned degree,unsigned knob)
 { return mdkit_logpoly(c,degree,(double)knob/127.0); }
-static __attribute__((unused)) uint32_t mdkit_affine(unsigned knob,unsigned shift)
-{ return ((uint32_t)knob<<shift)&MDKIT_MASK24; }
+static __attribute__((unused)) uint32_t mdkit_affine(unsigned lane,unsigned shift)
+{ return (((uint32_t)lane<<shift)>>7)&MDKIT_MASK24; }
 static __attribute__((unused)) uint32_t mdkit_affine_min(unsigned knob,unsigned shift,uint32_t minimum)
 {
     const uint32_t v=((uint32_t)knob<<shift)&MDKIT_MASK24;
     return v<minimum?minimum:v;
 }
-static __attribute__((unused)) uint32_t mdkit_inverse(unsigned knob,unsigned shift)
-{ return (UINT32_C(0x7fffff)-((uint32_t)knob<<shift))&MDKIT_MASK24; }
-static __attribute__((unused)) uint32_t mdkit_affine_offset(unsigned knob,int64_t step,int64_t offset)
-{ return (uint32_t)(((int64_t)knob*step+offset)&0xffffff); }
+static __attribute__((unused)) uint32_t mdkit_inverse(unsigned lane,unsigned shift)
+{ return (UINT32_C(0x7fffff)-(((uint32_t)lane<<shift)>>7))&MDKIT_MASK24; }
+static __attribute__((unused)) uint32_t mdkit_affine_offset(unsigned lane,int64_t step,int64_t offset)
+{ return (uint32_t)((((int64_t)lane*step>>7)+offset)&0xffffff); }
 
 
 /* ---- Control clock ------------------------------------------------------ */
@@ -181,9 +162,18 @@ static void efm_clock_seed(mdkit_control_clock *c,unsigned count,
     c->block=0; c->next_update=0; c->publish_block=0; c->pending_valid=0;
 }
 
+/* Lanes hold lane/128 (14-bit lanes, exact in float). Before the first
+ * render a control latches: it starts at its value instead of gliding. */
+static void efm_clock_latch(mdkit_control_clock *c)
+{
+    for(unsigned i=0;i<c->count;++i) c->raw[i]=c->current[i]=c->pending[i]=c->target[i];
+    c->pending_valid=0;
+}
+
 static void efm_clock_target(mdkit_control_clock *c,unsigned index,unsigned value)
 {
     if(index<c->count) c->target[index]=(float)(value>127u?127u:value);
+    if(!c->block) efm_clock_latch(c);
 }
 
 static void efm_clock_boundary(mdkit_control_clock *c)
@@ -195,7 +185,7 @@ static void efm_clock_boundary(mdkit_control_clock *c)
     if(c->block==c->next_update) {
         for(unsigned i=0;i<c->count;++i) {
             c->pending[i]=c->raw[i];
-            c->raw[i]=(3.0f*c->raw[i]+c->target[i])*0.25f;
+            c->raw[i]=(float)((3u*(uint32_t)(128.0f*c->raw[i])+128u*(uint32_t)c->target[i])/4u)/128.0f;
         }
         c->pending_valid=1;
         c->publish_block=c->block+1;
@@ -237,26 +227,32 @@ static void sd_resonance(const uint32_t in[32], uint32_t out[32], uint32_t coeff
 
 /* ---- Voice control law ------------------------------------------------- */
 
-static const double mdkit_sd_pitch[4] = { 14.500590089999303, 2.4796963378948127, -0.00549031602082840093, 0.00724890179121155491 };
+/* Pitch words from the 14-bit lane: index floor(lane * mul / 256) + 64 into
+ * the pitch table, an octave per 128. */
+static uint32_t sd_pitch_word(unsigned lane,unsigned mul,unsigned shift)
+{
+    const unsigned d=((lane*mul)>>8)+64u;
+    return ((uint32_t)mdkit_law_pitch[d&127u]<<((d>>7)+shift))&MDKIT_MASK24;
+}
 static void sd_build_controls(mdkit_efm_sd *s)
 {
     const float *k=s->clock.current;
-    s->op1_rate=mdkit_pitch_poly(mdkit_sd_pitch,3,(unsigned)k[MDKIT_EFM_SD_PTCH]);
-    s->op1_decay=mdkit_decay_rate((unsigned)k[MDKIT_EFM_SD_DEC],70u);
-    s->mod_rate=mdkit_affine((unsigned)k[MDKIT_EFM_SD_MFRQ],16u);
+    s->op1_rate=sd_pitch_word((unsigned)(128.0f*k[MDKIT_EFM_SD_PTCH]),5u,3u);
+    s->op1_decay=mdkit_decay_rate((unsigned)(128.0f*k[MDKIT_EFM_SD_DEC]),70u);
+    s->mod_rate=mdkit_affine((unsigned)(128.0f*k[MDKIT_EFM_SD_MFRQ]),16u);
     if(s->mod_rate<0x10000u) s->mod_rate=0x10000u;
-    s->mod_amount=mdkit_affine((unsigned)k[MDKIT_EFM_SD_MOD],16u);
-    s->fb_decay=mdkit_decay_rate((unsigned)k[MDKIT_EFM_SD_MDEC],82u);
-    s->noise_amount=mdkit_affine((unsigned)k[MDKIT_EFM_SD_NOIS],15u);
-    s->op2_decay=mdkit_decay_rate((unsigned)k[MDKIT_EFM_SD_NDEC],50u);
-    s->tail_coef=mdkit_inverse((unsigned)k[MDKIT_EFM_SD_HPF],15u);
+    s->mod_amount=mdkit_affine((unsigned)(128.0f*k[MDKIT_EFM_SD_MOD]),16u);
+    s->fb_decay=mdkit_decay_rate((unsigned)(128.0f*k[MDKIT_EFM_SD_MDEC]),82u);
+    s->noise_amount=mdkit_affine((unsigned)(128.0f*k[MDKIT_EFM_SD_NOIS]),15u);
+    s->op2_decay=mdkit_decay_rate((unsigned)(128.0f*k[MDKIT_EFM_SD_NDEC]),50u);
+    s->tail_coef=mdkit_inverse((unsigned)(128.0f*k[MDKIT_EFM_SD_HPF]),15u);
 }
 
 
 /* ---- Default controls --------------------------------------------------- */
 
 static const unsigned char mdkit_efm_sd_defaults[MDKIT_EFM_SD_CONTROLS] = {
-    27, 60, 14, 79, 0, 5, 127, 29
+    64, 55, 64, 64, 64, 32, 44, 16
 };
 
 static void mdkit_efm_sd_init(void *state)
@@ -297,6 +293,7 @@ static void mdkit_efm_sd_trigger(void *state)
     s->ring1_hist = s->ring1_delay = 0;
     s->ring2_hist = s->ring2_delay = 0;
     s->have_block = 0;
+    s->pos = 0;
 }
 
 static void mdkit_efm_sd_render(void *state, float *out, unsigned frames)
@@ -405,8 +402,18 @@ static const char *const mdkit_efm_sd_control_names[MDKIT_EFM_SD_CONTROLS] = {
     "PTCH", "DEC", "NOIS", "NDEC", "MOD", "MFRQ", "MDEC", "HPF"
 };
 
+static void efm_latch(void *state)
+{
+    efm_clock_latch(&((mdkit_efm_sd *)state)->clock);
+}
+
+static void efm_idle(void *state, unsigned blocks)
+{
+    mdkit_efm_sd *s = (mdkit_efm_sd *)state;
+    while (blocks--)
+        efm_clock_boundary(&s->clock);
+}
+
 const mdkit_voice mdkit_voice_efm_sd = {
-    "EFM-SD", 33u, MDKIT_EFM_SD_CONTROLS, mdkit_efm_sd_control_names,
-    sizeof(mdkit_efm_sd),
-    mdkit_efm_sd_init, mdkit_efm_sd_set_control, mdkit_efm_sd_trigger, mdkit_efm_sd_render, mdkit_efm_sd_defaults
+    "EFM-SD", 33u, MDKIT_EFM_SD_CONTROLS, mdkit_efm_sd_control_names, sizeof(mdkit_efm_sd), mdkit_efm_sd_init, mdkit_efm_sd_set_control, mdkit_efm_sd_trigger, mdkit_efm_sd_render, mdkit_efm_sd_defaults, efm_idle, efm_latch
 };

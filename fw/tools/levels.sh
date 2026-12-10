@@ -16,8 +16,8 @@ mnmd="-I$here/mnmd/include -I$here/mnmd/voices -I$here/mdkit/include -I$here/src
 for f in "$here"/mnmd/src/*.cpp; do
   c++ -std=c++11 -O2 -fwrapv -fno-exceptions -fno-rtti -w $mnmd -c "$f" -o "$work/mnmd-$(basename "$f" .cpp).o"
 done
-cc -std=c99 -O2 -ffp-contract=off -w $inc "$here/tools/levels.c" "$here/src/voices.c" "$here/src/sine_tables.c" \
+cc -std=c99 -O2 -ffp-contract=off -w $inc "$here/tools/levels.c" "$here/src/voices.c" "$here/src/wavecvt.c" "$here/src/sine_tables.c" \
   "$here"/mdkit/src/*/*/*.c "$work"/mnmd-*.o -lc++ -lm -o "$work/levels"
-ids=${*:-$(seq 1 43)}
+ids=${*:-$(seq 1 46)}
 for v in $ids; do echo "$v"; done | xargs -P "$(sysctl -n hw.ncpu 2>/dev/null || nproc)" -I{} \
   "$work/levels" {} "${RANDOM_CASES:-2000}" "${SEED:-1}" | sort -n

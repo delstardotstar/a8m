@@ -220,6 +220,10 @@ static void a8_prcm_init(uint32_t *regs)
             regs[a8_domains[i] / 4] = CLKTRCTRL_SW_WKUP;
         }
     }
+    /* MPU DPLL locked as MLO leaves it: 24 MHz * 499 / 12 / 1 = 998 MHz (hardware). */
+    regs[0x42c / 4] = (499u << 8) | 11u;    /* CM_CLKSEL_DPLL_MPU */
+    regs[0x488 / 4] = 7;                    /* CM_CLKMODE_DPLL_MPU: locked */
+    regs[0x4a8 / 4] = 1;                    /* CM_DIV_M2_DPLL_MPU */
 }
 
 static uint32_t a8_prcm_fixup(const uint32_t *regs, hwaddr off, uint32_t v)

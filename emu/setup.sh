@@ -5,8 +5,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 q="${A8_QEMU:-$root/ref/qemu}"
 
-for f in "$root"/emu/*.c "$root"/emu/*.h; do ln -sf "$f" "$q/hw/arm/$(basename "$f")"; done
-srcs=$(cd "$root/emu" && ls *.c | sed "s/.*/'&'/" | paste -sd, -)
+for f in "$root"/emu/am335x*.[ch] "$root"/emu/ssd1351.c; do ln -sf "$f" "$q/hw/arm/$(basename "$f")"; done
+srcs=$(cd "$root/emu" && ls am335x-*.c ssd1351.c | sed "s/.*/'&'/" | paste -sd, -)
 sed -i '' '/CONFIG_ASSIMIL8OR/d' "$q/hw/arm/meson.build"
 echo "arm_common_ss.add(when: 'CONFIG_ASSIMIL8OR', if_true: files($srcs))" >> "$q/hw/arm/meson.build"
 git -C "$q" checkout -q -- hw/arm/Kconfig

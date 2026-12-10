@@ -9,7 +9,7 @@
 #define C_WHITE     0xffffu
 #define C_TITLE     0x055cu     /* A8 cyan-blue */
 #define C_DIM       0x6b4du
-#define C_FAINT     0x31a6u
+#define C_FAINT     0x6b4du
 #define C_RED       0xe144u
 #define C_DRED      0x7082u
 #define C_GREEN     0x3ee7u

@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "eq.h"
 #include "fx.h"
+#include "interp.h"
 #include "mix_fx.h"
 #include "preset.h"
 #include "samples.h"
@@ -43,15 +44,22 @@ static struct tl_tables tables[2];
 static volatile uint32_t live;
 static uint8_t polled;
 
-static struct lock locks[CHANNELS];
+/* One lock per sample voice: a channel's shared voice at its index, zone z's
+ * instance at CHANNELS + ch * ZONES + z. */
+static struct lock locks[INTERP_SLOTS];
 static struct clock clocks[CLOCKS];
 static struct clock_now clock_at[CLOCKS][AUDIO_BLOCK];
 /* The delay's CV CLOCK (mix_fx.h), run beside the channels' clocks. */
 static struct clock delay_clock;
 static volatile uint8_t delay_input = CLOCK_INPUT_NONE;
 static uint32_t delay_ppqn;
-static struct lock_zone work[CHANNELS];
-static volatile int32_t steps_now[CHANNELS];
+static struct lock_zone work[INTERP_SLOTS];
+static volatile int32_t steps_now[INTERP_SLOTS];
+
+static int lock_channel(int li)
+{
+    return li < CHANNELS ? li : (li - CHANNELS) / ZONES;
+}
 static uint32_t streams_now;
 
 /* ---- slice maps ---- */
@@ -127,7 +135,7 @@ static int wanted(int ch)
 {
     const struct channel_cfg *c = &preset.ch[preset_param_channel(ch)];
 
-    return c->tl.on && !c->machine;
+    return c->tl.on && (!preset_machine(c) || preset_mixed(c));
 }
 
 static void maps_poll(void)
@@ -269,7 +277,7 @@ void tlock_tempo(int ch, int zone, struct tlock_tempo *out)
     if (out->clock_live) {
         out->bpm10 = clock_bpm10(k, clock_ppqn(c));
     }
-    const struct sample *sm = preset.ch[c].machine ? 0 : zone_span(c, zone & (ZONES - 1), &span, &smp);
+    const struct sample *sm = zone_span(c, zone & (ZONES - 1), &span, &smp);
     if (!sm || !span || !sm->rate) {
         return;
     }
@@ -433,9 +441,11 @@ void tlock_poll(void)
         live = next;
     }
     const struct tl_tables *l = &tables[live];
-    for (int c = 0; c < CHANNELS; c++) {
-        if (l->on[c] && locks[c].engaged) {
-            joins_plan(&locks[c], &l->zone[c][locks[c].zone & (ZONES - 1)], l->pair[c], steps_now[c]);
+    for (int li = 0; li < INTERP_SLOTS; li++) {
+        int c = lock_channel(li);
+
+        if (l->on[c] && locks[li].engaged) {
+            joins_plan(&locks[li], &l->zone[c][locks[li].zone & (ZONES - 1)], l->pair[c], steps_now[li]);
         }
     }
 }
@@ -478,7 +488,14 @@ void tlock_block(unsigned frames, const int32_t (*in)[2])
     if (sub++ % BLOCKS_PER_32) {
         return;
     }
-    for (int c = 0; c < CHANNELS; c++) {
+    uint64_t on;
+
+    _Static_assert(CHANNELS == 8, "on[] is read as one word");
+    memcpy(&on, t->on, sizeof(on));
+    if (!on && !streams_now) {
+        return;
+    }
+    for (int c = 0; c < INTERP_SLOTS; c++) {
         if (locks[c].mixing) {
             streams += locks[c].streams[0].active + locks[c].streams[1].active;
         }
@@ -500,16 +517,17 @@ int tlock_pair(int ch)
     return ch >= 0 && ch < CHANNELS && t->on[ch] && t->pair[ch];
 }
 
-int tlock_begin(int ch, int zone, int64_t start, int64_t end, int64_t lstart, int64_t lend, int looping,
+int tlock_begin(int li, int zone, int64_t start, int64_t end, int64_t lstart, int64_t lend, int looping,
                 int32_t step, struct tlock_ch *out)
 {
     const struct tl_tables *t = &tables[live];
+    int ch = lock_channel(li);
     const struct lock_zone *tz = &t->zone[ch][zone & (ZONES - 1)];
-    struct lock_zone *z = &work[ch];
+    struct lock_zone *z = &work[li];
 
-    steps_now[ch] = step;
+    steps_now[li] = step;
     if (!t->on[ch] || !tz->count) {
-        tlock_idle(ch);
+        tlock_idle(li);
         return 0;
     }
     /* The voice's own range (its position mods included). */
@@ -517,7 +535,7 @@ int tlock_begin(int ch, int zone, int64_t start, int64_t end, int64_t lstart, in
     uint32_t loop = 0, turn;
     last = last < analysed ? last : analysed;
     if (last <= first + 2 * READ_MARGIN) {
-        tlock_idle(ch);
+        tlock_idle(li);
         return 0;
     }
     turn = last;
@@ -535,7 +553,7 @@ int tlock_begin(int ch, int zone, int64_t start, int64_t end, int64_t lstart, in
         z->turn = turn;
         z->loop_index = (u16)(loop ? timelock_after(z, loop - 1u) : 0u);
     }
-    out->l = &locks[ch];
+    out->l = &locks[li];
     out->z = z;
     out->zone = (uint32_t)zone;
     out->pair = t->pair[ch];

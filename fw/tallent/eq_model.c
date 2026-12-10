@@ -10,7 +10,11 @@
 #define EQ_CV_BANK_WIDTH 3u
 #define EQ_CV_VOLTS_PER_COUNT (5.0f/32768)
 #define EQ_CV_DEADBAND 48            /* counts, about 7 mV: above idle input noise */
+#ifdef PROFILE_EQ_EVERY_POLL
+#define EQ_CV_UPDATE_TICKS 0u        /* profile hashes: no dependence on instruction count */
+#else
 #define EQ_CV_UPDATE_TICKS 2u        /* ~2 ms between CV-driven banks */
+#endif
 static struct eq_value base_used[8], rendered[8];
 static signed short cv_held[EQ_CV_INPUTS];
 static struct eq_bank banks[2];
@@ -40,7 +44,8 @@ s32 eq_cv_input(s32 source, u32 channel)
 s32 eq_cv_counts(s32 source, u32 channel)
 {
     s32 input = eq_cv_input(source, channel);
-    return input < 0 ? 0 : cv_held[input];
+    if (input < 0) return 0;
+    return channel < 8 && (ta_hold_on >> channel & 1) ? ((volatile s16 *)ta_cv_counts)[TA_HOLD_ROW(channel) + input] : cv_held[input];
 }
 static float volts(s32 source, u32 channel) { return eq_cv_counts(source, channel)*EQ_CV_VOLTS_PER_COUNT; }
 u32 eq_modulated(const struct eq_value *value)
@@ -73,16 +78,64 @@ static void sample_cv(void)
     u32 now = ta_ticks();
     if ((u32)(now - cv_sampled_at) < EQ_CV_UPDATE_TICKS) return;
     cv_sampled_at = now;
+    static u32 hold_seen;
+    if (hold_seen != ta_hold_gen) { hold_seen = ta_hold_gen; cv_moved = 1; }
     for (u32 n = 0; n < EQ_CV_INPUTS; ++n) {
         s32 sample = ta_cv_counts[n], delta = sample - cv_held[n];
         if (delta >= EQ_CV_DEADBAND || delta <= -EQ_CV_DEADBAND) { cv_held[n] = (signed short)sample; cv_moved = 1; }
+    }
+}
+static s32 eq_lane_mask(const struct eq_value *v)
+{
+    return v->on && (v->hpf || v->gain[0] || v->gain[1] || v->gain[2]) ? -1 : 0;
+}
+/* Every zone's settings of a lane that has zone overrides (the effective
+ * ones: CV applied), kept current here so the renderer's zone switch is a
+ * pick, not a build. */
+static struct eq_value zbase_used[8][ZONES], zrendered[8][ZONES];
+static void zone_set(struct eq_zone_set *set, const struct eq_value *v)
+{
+    s32 row[5][5];
+    eq_coefficients(v, row);
+    set->mask = eq_lane_mask(v);
+    memcpy(set->coefficient, row, sizeof(row));
+}
+static void eq_zones(struct eq_bank *bank, const struct eq_bank *active, u32 ch, u32 master, u32 full, u32 *changed,
+                     u32 *have)
+{
+    u32 on = ta_zone_eq(master);
+    bank->zm[ch] = on ? (u8)(master + 1) : 0;
+    if (bank->zm[ch] != (active ? active->zm[ch] : 0)) *changed = 1;
+    if (!on) return;
+    u32 rebuild = full || !active || active->zm[ch] != bank->zm[ch];
+    for (u32 z = 0; z < ZONES; ++z) {
+        struct eq_value wanted;
+        if (master != ch) {
+            wanted = zrendered[master][z];
+            ta_eq_right(ch, &wanted);
+            if (!rebuild && !memcmp(&wanted, &zrendered[ch][z], sizeof(wanted))) continue;
+        } else {
+            const struct eq_value *base = ta_eq_zone(master, z);
+            if (!rebuild && !memcmp(base, &zbase_used[ch][z], sizeof(*base)) && !(cv_moved && eq_modulated(base))) continue;
+            zbase_used[ch][z] = *base;
+            eq_modulate(base, master, &wanted);
+            wanted.override = 0;
+            if (!rebuild && !memcmp(&wanted, &zrendered[ch][z], sizeof(wanted))) continue;
+        }
+        zrendered[ch][z] = wanted;
+        if (!rebuild && !(*have >> ch & 1)) {
+            memcpy(bank->zone[ch], active->zone[ch], sizeof(bank->zone[ch]));
+            *have |= 1u << ch;
+        }
+        zone_set(&bank->zone[ch][z], &wanted);
+        *changed = 1;
     }
 }
 static void lane(struct eq_bank *bank, u32 ch, const struct eq_value *v)
 {
     s32 row[5][5];
     eq_coefficients(v, row);
-    bank->group[ch/4].mask[ch%4] = v->on && (v->hpf || v->gain[0] || v->gain[1] || v->gain[2]) ? -1 : 0;
+    bank->group[ch/4].mask[ch%4] = eq_lane_mask(v);
     for (u32 section = 0; section < 5; ++section)
         for (u32 c = 0; c < 5; ++c) bank->group[ch/4].coefficient[section][c][ch%4] = row[section][c];
 }
@@ -93,10 +146,13 @@ void eq_foreground_poll(void)
     struct eq_bank *bank = eq_mailbox.active == &banks[0] ? &banks[1] : &banks[0];
     u32 changed = force || !eq_mailbox.active;
     /* Start from the published set; only changed lanes are rebuilt. */
-    if (!changed) memcpy(bank, eq_mailbox.active, sizeof(*bank));
+    const u32 full = changed;
+    u32 have = 0;
+    if (!changed) memcpy(bank, eq_mailbox.active, EQ_BANK_FIXED);
     for (u32 ch = 0; ch < 8; ++ch) {
         u32 master = ch;
         master = ta_master(ch);
+        eq_zones(bank, eq_mailbox.active, ch, master, full, &changed, &have);
         u32 rebuild = changed;
         if (master != ch) {
             /* Right follows its master's snapshot so a panel interrupt between
@@ -123,7 +179,18 @@ void eq_foreground_poll(void)
         lane(bank, ch, &wanted);
     }
     cv_moved = 0;
+    bank->zlanes = bank->zany = 0;
+    for (u32 ch = 0; ch < 8; ++ch) {
+        if (!bank->zm[ch]) continue;
+        bank->zany = 1;
+        for (u32 z = 0; z < ZONES; ++z)
+            if (bank->zone[ch][z].mask) bank->zlanes |= (u8)(1u << ch);
+    }
     if (!changed) return;
+    if (!full)
+        for (u32 ch = 0; ch < 8; ++ch)
+            if (bank->zm[ch] && !(have >> ch & 1) && eq_mailbox.active->zm[ch] == bank->zm[ch])
+                memcpy(bank->zone[ch], eq_mailbox.active->zone[ch], sizeof(bank->zone[ch]));
     force = 0;
     MEMORY_BARRIER();
     eq_mailbox.pending = bank;
@@ -216,21 +283,25 @@ void filter_live(const struct filter_value *value, u32 channel, struct filter_va
 }
 /* channel's inputs are the ones its cutoff CV reads (a Stereo/Right lane's
  * are its master's). */
+static void filter_vectors(const struct filter_value *used, u32 channel, s32 row[FILTER_VECTORS])
+{
+    filter_lane(used, row);
+    s32 input = routed(used, FILTER_MOD_CUTOFF) ? eq_cv_input(used->source[FILTER_MOD_CUTOFF], channel) : -1;
+    if (input >= 0) {
+        union { float f; s32 bits; } scale = { .f = used->amount[FILTER_MOD_CUTOFF]*(1.0f/EQ_CV_AMOUNT_MAX)*
+            FILTER_CUTOFF_OCTAVES_PER_VOLT*EQ_CV_VOLTS_PER_COUNT };
+        row[FILTER_VECTOR_CV_INPUT] = (input + (channel < 8 && (ta_hold_on >> channel & 1) ? (s32)TA_HOLD_ROW(channel) : 0))*(s32)CV_INPUT_BYTES;
+        row[FILTER_VECTOR_CV_SCALE] = scale.bits;
+        row[FILTER_VECTOR_DYNAMIC_MASK] = -1;
+    }
+}
 static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const struct filter_value *v)
 {
     s32 row[FILTER_VECTORS];
     if (v->type != FILTER_OFF) filter_last_on[ch] = *v;
     const struct filter_value *used = v->type != FILTER_OFF || !filter_last_on[ch].type ? v : &filter_last_on[ch];
-    filter_lane(used, row);
+    filter_vectors(used, channel, row);
     if (v->type == FILTER_OFF) row[FILTER_VECTOR_MASK] = 0;
-    s32 input = routed(used, FILTER_MOD_CUTOFF) ? eq_cv_input(used->source[FILTER_MOD_CUTOFF], channel) : -1;
-    if (input >= 0) {
-        union { float f; s32 bits; } scale = { .f = used->amount[FILTER_MOD_CUTOFF]*(1.0f/EQ_CV_AMOUNT_MAX)*
-            FILTER_CUTOFF_OCTAVES_PER_VOLT*EQ_CV_VOLTS_PER_COUNT };
-        row[FILTER_VECTOR_CV_INPUT] = input*(s32)CV_INPUT_BYTES;
-        row[FILTER_VECTOR_CV_SCALE] = scale.bits;
-        row[FILTER_VECTOR_DYNAMIC_MASK] = -1;
-    }
     s32 (*group)[4] = bank->vector[ch/4];
     for (u32 n = 0; n < FILTER_VECTORS; ++n) group[n][ch%4] = row[n];
     /* The renderer skips the moving cutoff when no lane of the group uses it. */
@@ -238,15 +309,56 @@ static void filter_store(struct filter_bank *bank, u32 ch, u32 channel, const st
     for (u32 lane = 0; lane < 4; ++lane) moves |= group[FILTER_VECTOR_DYNAMIC_MASK][lane];
     group[FILTER_VECTOR_FLAGS][FILTER_FLAG_DYNAMIC] = moves != 0;
 }
+/* The zone sets, as eq_zones'. A set that is Off has its own vectors and a
+ * clear mask; the renderer fades the lane out through its last On set's. */
+static struct filter_value fzbase_used[8][ZONES], fzrendered[8][ZONES];
+static void filter_zones(struct filter_bank *bank, const struct filter_bank *active, u32 ch, u32 master, u32 full,
+                         u32 *changed, u32 *have)
+{
+    u32 on = ta_zone_filter(master);
+    bank->zm[ch] = on ? (u8)(master + 1) : 0;
+    if (bank->zm[ch] != (active ? active->zm[ch] : 0)) *changed = 1;
+    if (!on) return;
+    u32 rebuild = full || !active || active->zm[ch] != bank->zm[ch];
+    for (u32 z = 0; z < ZONES; ++z) {
+        struct filter_value wanted;
+        if (master != ch) {
+            wanted = fzrendered[master][z];
+            wanted.cutoff = (u16)filter_right_cutoff(&wanted);
+            wanted.right = 0;
+            if (!rebuild && !memcmp(&wanted, &fzrendered[ch][z], sizeof(wanted))) continue;
+        } else {
+            const struct filter_value *base = ta_filter_zone(master, z);
+            if (!rebuild && !memcmp(base, &fzbase_used[ch][z], sizeof(*base)) && !filter_modulated(base)) continue;
+            fzbase_used[ch][z] = *base;
+            filter_modulate(base, master, &wanted, z == ta_zone(master));
+            wanted.override = 0;
+            if (!rebuild && !memcmp(&wanted, &fzrendered[ch][z], sizeof(wanted))) continue;
+        }
+        fzrendered[ch][z] = wanted;
+        if (!rebuild && !(*have >> ch & 1)) {
+            memcpy(bank->zone[ch], active->zone[ch], sizeof(bank->zone[ch]));
+            *have |= 1u << ch;
+        }
+        filter_vectors(&wanted, master, bank->zone[ch][z]);
+        if (wanted.type == FILTER_OFF) bank->zone[ch][z][FILTER_VECTOR_MASK] = 0;
+        *changed = 1;
+    }
+}
 void filter_foreground_poll(void)
 {
     if (filter_mailbox.pending) return;
+    static u32 hold_seen;
+    if (hold_seen != ta_hold_gen) { hold_seen = ta_hold_gen; filter_force = 1; }
     struct filter_bank *bank = filter_mailbox.active == &filter_banks[0] ? &filter_banks[1] : &filter_banks[0];
     u32 rebuild = filter_force || !filter_mailbox.active, changed = rebuild;
-    if (!rebuild) memcpy(bank, filter_mailbox.active, sizeof(*bank));
+    const u32 full = rebuild;
+    u32 have = 0;
+    if (!rebuild) memcpy(bank, filter_mailbox.active, FILTER_BANK_FIXED);
     for (u32 ch = 0; ch < 8; ++ch) {
         u32 master = ch;
         master = ta_master(ch);
+        filter_zones(bank, filter_mailbox.active, ch, master, full, &changed, &have);
         if (master != ch) {
             /* The master's settings, with the cutoff moved by the master's
              * right-side offset. Cutoff CV then moves both lanes. */
@@ -272,7 +384,18 @@ void filter_foreground_poll(void)
         changed = 1;
         filter_store(bank, ch, master, &wanted);
     }
+    bank->zlanes = bank->zany = 0;
+    for (u32 ch = 0; ch < 8; ++ch) {
+        if (!bank->zm[ch]) continue;
+        bank->zany = 1;
+        for (u32 z = 0; z < ZONES; ++z)
+            if (bank->zone[ch][z][FILTER_VECTOR_MASK]) bank->zlanes |= (u8)(1u << ch);
+    }
     if (!changed) return;
+    if (!full)
+        for (u32 ch = 0; ch < 8; ++ch)
+            if (bank->zm[ch] && !(have >> ch & 1) && filter_mailbox.active->zm[ch] == bank->zm[ch])
+                memcpy(bank->zone[ch], filter_mailbox.active->zone[ch], sizeof(bank->zone[ch]));
     filter_force = 0;
     MEMORY_BARRIER();
     filter_mailbox.pending = bank;

@@ -120,8 +120,10 @@ static void bits8(const char *k, uint8_t b)
 
 static const char *voice_of(const struct channel_cfg *c)
 {
-    if (c->machine > 0 && c->machine < VOICE_COUNT && voices[c->machine]) {
-        return voices[c->machine]->name;
+    int m = preset_machine(c);
+
+    if (m > 0 && m < VOICE_COUNT && voices[m]) {
+        return voices[m]->name;
     }
     return c->s.zone[0].smp ? "SAMPLE" : "OFF";
 }
@@ -143,7 +145,7 @@ static void channels(void)
         }
         s(ch ? ",{" : "{");
         kstr("voice", voice_of(c));
-        if (!c->machine && smp) {
+        if (!preset_machine(c) && smp) {
             kstr("sample", samples_valid(smp - 1) ? samples[smp - 1].name : "?");
             kint("zones", (uint64_t)zones);
         }
@@ -155,8 +157,8 @@ static void channels(void)
         FX(c->eq.on, "eq");
         FX(c->filter.type, "filter");
         FX(m->comp[ch].ratio || m->comp[ch].drive, "comp");
-        FX(!c->machine && c->grain.value[GRAIN_ON], "grain");
-        FX(!c->machine && c->tl.on, "timelock");
+        FX(smp && c->grain.value[GRAIN_ON], "grain");
+        FX(smp && c->tl.on, "timelock");
         FX(m->reverb_send[ch], "reverb_send");
         FX(m->delay_send[ch], "delay_send");
 #undef FX
@@ -285,6 +287,9 @@ static void build(const char *trigger)
     kint("max_us", engine_status.render_us_max);
     kint("cpu", engine_status.render_us_last * 100u / 667u);
     kint("overld", engine_status.overloads);
+    kint("voices", engine_status.voices);
+    kint("voices_max", engine_status.voices_max);
+    kint("stolen", engine_status.stolen);
     kint("loop_ms", ui_loop_ms_max());
     kint("in_late", audio_stats.in_late);
     kint("in_lost", audio_stats.in_lost);

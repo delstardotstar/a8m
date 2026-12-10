@@ -7,7 +7,7 @@
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_b2_defaults[MDKIT_MAX_CONTROLS] = {
-    60, 65, 41, 62, 91, 44, 56, 58
+    0, 64, 96, 64, 0, 0, 0, 0
 };
 
 
@@ -569,7 +569,32 @@ static void b2_render(void *state, float *out, unsigned frames)
 static const char *const b2_names[8] = {
     "PTCH", "DEC", "RAMP", "HOLD", "TICK", "NOIS", "DIRT", "DIST"
 };
+static void trx_latch(void *state)
+{
+  mdkit_trx_b2 *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->target_mask & (1u << i))
+      c->target[i] = (float)s->queued_targets[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->target_mask = 0;
+  c->pending_valid = 0;
+  b2_controls(s);
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  b2_set_control(state, i, v);
+  if (!((mdkit_trx_b2 *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_b2 *s = state;
+  while (blocks--)
+    b2_boundary(s);
+}
 const mdkit_voice mdkit_voice_trx_b2 = {
-    "TRX-B2", 28, 8, b2_names, sizeof(mdkit_trx_b2),
-    b2_init, b2_set_control, b2_trigger, b2_render, mdkit_trx_b2_defaults
+    "TRX-B2", 28, 8, b2_names, sizeof(mdkit_trx_b2), b2_init, trx_set, b2_trigger, b2_render, mdkit_trx_b2_defaults, trx_idle, trx_latch
 };

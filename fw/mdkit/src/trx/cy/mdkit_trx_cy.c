@@ -2,12 +2,13 @@
  * TRX-CY standalone synthesis voice.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_cy.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_cy_defaults[MDKIT_MAX_CONTROLS] = {
-    127, 0, 0, 127, 0, 127, 64, 64
+    64, 64, 64, 64, 64, 64, 0, 0
 };
 #define trx_cy_MD_MASK24 UINT32_C(0xffffff)
 #define trx_cy_MD_MASK48 UINT64_C(0xffffffffffff)
@@ -288,24 +289,6 @@ static const uint32_t trx_cy_control_word_10[128]={
  0x740000u,0x74c000u,0x758000u,0x764000u,0x770000u,0x77c000u,0x788000u,0x794000u,
  0x7a0000u,0x7ac000u,0x7b8000u,0x7c4000u,0x7d0000u,0x7dc000u,0x7e8000u,0x7f4000u,
 };
-static const uint32_t trx_cy_control_word_11[128]={
- 0x000020u,0x000020u,0x000020u,0x000021u,0x000021u,0x000021u,0x000022u,0x000022u,
- 0x000022u,0x000023u,0x000023u,0x000023u,0x000024u,0x000024u,0x000024u,0x000025u,
- 0x000025u,0x000025u,0x000026u,0x000026u,0x000026u,0x000027u,0x000027u,0x000027u,
- 0x000028u,0x000028u,0x000028u,0x000029u,0x000029u,0x000029u,0x00002au,0x00002au,
- 0x00002au,0x00002bu,0x00002bu,0x00002bu,0x00002cu,0x00002cu,0x00002cu,0x00002du,
- 0x00002du,0x00002du,0x00002eu,0x00002eu,0x00002eu,0x00002fu,0x00002fu,0x00002fu,
- 0x000030u,0x000030u,0x000030u,0x000031u,0x000031u,0x000031u,0x000032u,0x000032u,
- 0x000032u,0x000033u,0x000033u,0x000033u,0x000034u,0x000034u,0x000034u,0x000035u,
- 0x000035u,0x000035u,0x000036u,0x000036u,0x000036u,0x000037u,0x000037u,0x000037u,
- 0x000038u,0x000038u,0x000038u,0x000039u,0x000039u,0x000039u,0x00003au,0x00003au,
- 0x00003au,0x00003bu,0x00003bu,0x00003bu,0x00003cu,0x00003cu,0x00003cu,0x00003du,
- 0x00003du,0x00003du,0x00003eu,0x00003eu,0x00003eu,0x00003fu,0x00003fu,0x00003fu,
- 0x000040u,0x000040u,0x000040u,0x000041u,0x000041u,0x000041u,0x000042u,0x000042u,
- 0x000042u,0x000043u,0x000043u,0x000043u,0x000044u,0x000044u,0x000044u,0x000045u,
- 0x000045u,0x000045u,0x000046u,0x000046u,0x000046u,0x000047u,0x000047u,0x000047u,
- 0x000048u,0x000048u,0x000048u,0x000049u,0x000049u,0x000049u,0x00004au,0x00004au,
-};
 static const uint32_t trx_cy_control_word_12[128]={
  0x7f263bu,0x7f273bu,0x7f283bu,0x7f293bu,0x7f2a3bu,0x7f2b3bu,0x7f2c3bu,0x7f2d3bu,
  0x7f2e3bu,0x7f2f3bu,0x7f303bu,0x7f313bu,0x7f323bu,0x7f333bu,0x7f343bu,0x7f353bu,
@@ -324,8 +307,10 @@ static const uint32_t trx_cy_control_word_12[128]={
  0x7f963bu,0x7f973bu,0x7f983bu,0x7f993bu,0x7f9a3bu,0x7f9b3bu,0x7f9c3bu,0x7f9d3bu,
  0x7f9e3bu,0x7f9f3bu,0x7fa03bu,0x7fa13bu,0x7fa23bu,0x7fa33bu,0x7fa43bu,0x7fa53bu,
 };
-static void trx_cy_trx_cy_from_knobs(const float k[8],uint32_t p[13]){p[0]=trx_cy_control_word_0[(unsigned)k[1]];p[1]=trx_cy_control_word_1[(unsigned)k[0]];p[2]=trx_cy_control_word_2[(unsigned)k[0]];p[3]=trx_cy_control_word_3[(unsigned)k[0]];p[4]=trx_cy_control_word_4[(unsigned)k[0]];p[5]=trx_cy_control_word_5[(unsigned)k[0]];p[6]=trx_cy_control_word_6[(unsigned)k[0]];p[7]=trx_cy_control_word_7[(unsigned)k[3]];p[8]=trx_cy_control_word_8[(unsigned)k[4]];p[9]=trx_cy_control_word_9[(unsigned)k[4]];p[10]=trx_cy_control_word_10[(unsigned)k[2]];p[11]=trx_cy_control_word_11[(unsigned)k[5]];p[12]=trx_cy_control_word_12[(unsigned)k[1]];}
-static void trx_cy_cy_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)(raw[i]>>7);trx_cy_trx_cy_from_knobs(k,p);}
+static void trx_cy_trx_cy_from_knobs(const float k[8],uint32_t p[13]){p[0]=trx_cy_control_word_0[(unsigned)k[1]];p[1]=trx_cy_control_word_1[(unsigned)k[0]];p[2]=trx_cy_control_word_2[(unsigned)k[0]];p[3]=trx_cy_control_word_3[(unsigned)k[0]];p[4]=trx_cy_control_word_4[(unsigned)k[0]];p[5]=trx_cy_control_word_5[(unsigned)k[0]];p[6]=trx_cy_control_word_6[(unsigned)k[0]];p[7]=trx_cy_control_word_7[(unsigned)k[3]];p[8]=trx_cy_control_word_8[(unsigned)k[4]];p[9]=trx_cy_control_word_9[(unsigned)k[4]];p[10]=trx_cy_control_word_10[(unsigned)k[2]];p[12]=trx_cy_control_word_12[(unsigned)k[1]];}
+/* Knob index per control: round(lane / 128) for the controls whose upward
+ * settle (lane 128 T - 3) plays as T on the MD, floor for the others. */
+static void trx_cy_cy_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)((raw[i]+((0xffu>>i)&1u)*64u)>>7);trx_cy_trx_cy_from_knobs(k,p);p[11]=raw[5]/384u+32u;}
 
 
 
@@ -357,15 +342,7 @@ static inline double trx_cy_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_cy_trx_model_offset_a_c[30]={-232.399680398,153.649305252,-56.7606534091,23.5448649658,-10.6578480114,4.79767127404,-81.056751598,22.7077837039,-2.96244673295,0.299532376803,0.0532892400568,-0.0105212089343,-39.1668372957,14.9894597998,-2.21767366486,0.405478971463,-0.0117738691504,0.138342962517,-15.9882689259,7.39288842873,-1.35951208431,0.190096146761,0.00637058241878,-0.116429618127,-5.5138140884,3.0706297243,-0.547032748071,0.15553066531,0.0144368154093,-0.0443455945788};
-static const double trx_cy_trx_model_offset_b_c[13]={-357.643862343,-265.373321533,59.3405978631,-17.7956076723,5.97881763422,-2.11982610249,0.784178870543,-0.267558388544,0.0889657720231,0.0650633677486,0.00493977326511,-0.0123225741715,-0.021290158449};
-static inline int trx_model_offset(unsigned i) {
-    if(i>=128) return (int)trx_model_round(trx_cy_trx_model_cheb(trx_cy_trx_model_offset_b_c,13,2.0*(i-128)/127.0-1.0));
-    unsigned part=i<8?0:i<16?1:i<32?2:i<64?3:4;
-    static const unsigned trx_cy_bounds[]={0,8,16,32,64,128};
-    unsigned lo=trx_cy_bounds[part],hi=trx_cy_bounds[part+1];
-    return (int)trx_model_round(trx_cy_trx_model_cheb(trx_cy_trx_model_offset_a_c+part*6,6,2.0*(i-lo)/(hi-lo-1)-1.0));
-}
+static inline int trx_model_offset(unsigned i) { return mdkit_law_trx_offset[i]; }
 static uint32_t trx_cy_trx_model_memory_calc(unsigned i) {
     if(i<256) return (uint32_t)trx_model_offset(i)&0xffffffu;
     unsigned x=i<4352?i-256:i-4352;
@@ -510,5 +487,32 @@ static void trx_cy_cy_block(mdkit_trx_cy*s)
 static void trx_cy_cy_render(void*state,float*out,unsigned frames)
 {mdkit_trx_cy*s=state;while(frames){if(!s->pos){trx_cy_cy_boundary(s);trx_cy_cy_block(s);}unsigned n=32-s->pos;if(n>frames)n=frames;for(unsigned i=0;i<n;++i)out[i]=(float)trx_cy_md_s24(s->block[s->pos+i])/8388608;frames-=n;out+=n;s->pos=(s->pos+n)&31;}}
 static const char*const trx_cy_names[]={"RICH","DEC","TOP","TTUN","SIZE","PEAK"};
-const mdkit_voice mdkit_voice_trx_cy={"TRX-CY",24,6,trx_cy_names,sizeof(mdkit_trx_cy),trx_cy_cy_init,trx_cy_cy_set,trx_cy_cy_trigger,trx_cy_cy_render, mdkit_trx_cy_defaults
+static void trx_latch(void *state)
+{
+  mdkit_trx_cy *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  trx_cy_cy_controls(s);
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_cy_cy_set(state, i, v);
+  if (!((mdkit_trx_cy *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_cy *s = state;
+  while (blocks--)
+    trx_cy_cy_boundary(s);
+}
+const mdkit_voice mdkit_voice_trx_cy = {
+    "TRX-CY", 24, 6, trx_cy_names, sizeof(mdkit_trx_cy), trx_cy_cy_init, trx_set, trx_cy_cy_trigger, trx_cy_cy_render, mdkit_trx_cy_defaults, trx_idle, trx_latch
 };

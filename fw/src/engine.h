@@ -37,6 +37,9 @@ void engine_samples_stop(void);
  * renders again, the waiting triggers first. Main loop only. */
 void engine_hush(void);
 void engine_unhush(void);
+/* A preset load: machine controls jump to the new values instead of
+ * gliding (the Machinedrum's kit load). Call with the new preset live. */
+void engine_relatch(void);
 /* Channel buttons held (bit per channel), from the main loop: a gated
  * sample fired by a button plays while it is held. */
 extern volatile uint8_t engine_buttons;
@@ -56,13 +59,17 @@ struct engine_status {
     uint8_t gates;
     uint32_t render_us_max, render_us_last;
     uint32_t overloads;         /* times all voices were put to sleep */
+    uint32_t stolen;            /* zone instances the guard stopped */
+    uint8_t voices, voices_max; /* sounding instances this block, and the high-water mark */
     uint32_t triggers[CHANNELS];    /* count per channel, for the LEDs */
     /* What last fired each channel: 0-7 = that channel's gate input,
      * 8-15 = that channel's button, 16-23 = that channel's latch (for LEDs
      * that stay lit while held), TRIG_SRC_AUTO = Trigger On Select. */
     uint8_t trigger_src[CHANNELS];
     uint8_t latched;
-    uint8_t zone[CHANNELS];             /* sample voice's zone, last played */
+    uint8_t zone[CHANNELS];             /* the zone the position points at (last played) */
+    float zpeak[CHANNELS][ZONES];       /* per zone instance output, 0..1, decaying */
+    int16_t zone_volts[CHANNELS];       /* the zone CV, 0.01 V (0 when Off) */
     uint32_t preset_cv[PCV_COUNT];      /* counted rises */
     uint32_t preset_cv_ticks;           /* time_ticks of the last one */
 };
@@ -80,14 +87,22 @@ extern volatile unsigned engine_scope_head;
 /* Effective value of a destination after CV, as the engine last used it. */
 extern volatile int16_t engine_value[CHANNELS][D_COUNT];
 
+/* Machine control values after CV, per zone instance (what set_control got). */
+extern volatile int16_t engine_zvalue[CHANNELS][ZONES][CONTROLS];
+
+/* Machine zones whose voices are not prepared yet (profile builds loop
+ * engine_service and engine_zones_swap until none). */
+int engine_zones_pending(void);
+void engine_zones_swap(void);
+
 /* Voltage seen by a CV source for a channel (0 for Off). */
 float engine_cv(int src, int ch);
 
 float fast_exp2(float x);
 
-/* Channel ch's sample voice for diag reports: plane, position and play
+/* A sample voice for diag reports (a channel, or slot + 1 << 8): plane, position and play
  * limit in frames, flags (on, tail << 4, rev << 8, looping << 12, sample
  * index << 16). */
-void engine_diag(int ch, uint32_t w[4]);
+void engine_diag(int d, uint32_t w[4]);
 
 #endif

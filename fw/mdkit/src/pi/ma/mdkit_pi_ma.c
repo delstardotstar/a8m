@@ -7,12 +7,13 @@
  */
 #include "mdkit_pi_ma.h"
 #include "mdkit_pi_modes.h"
+#include "mdkit_laws.h"
 #include <stdint.h>
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_ma_defaults[MDKIT_MAX_CONTROLS] = {
-    90, 0, 72, 96, 64, 64, 64, 64
+    99, 0, 72, 96, 64, 0, 0, 0
 };
 
 
@@ -521,50 +522,6 @@ static uint32_t mdkit_pi_ma_word3(unsigned raw){
  unsigned low=0,high=128;
  while(low+1<high){unsigned mid=(low+high)/2;if(mdkit_pi_ma_word3_start[mid]<=raw)low=mid;else high=mid;}
  return (mdkit_pi_ma_word3_value[low]+mdkit_pi_ma_word3_delta[low]*(raw-mdkit_pi_ma_word3_start[low]))&0xffffff;
-}
-static const uint16_t mdkit_pi_ma_word4_start[128]={
-0,128,256,384,512,640,768,896,1024,1152,1280,1408,
-1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,
-3072,3200,3328,3456,3584,3712,3840,3968,4096,4224,4352,4480,
-4608,4736,4864,4992,5120,5248,5376,5504,5632,5760,5888,6016,
-6144,6272,6400,6528,6656,6784,6912,7040,7168,7296,7424,7552,
-7680,7808,7936,8064,8192,8320,8448,8576,8704,8832,8960,9088,
-9216,9344,9472,9600,9728,9856,9984,10112,10240,10368,10496,10624,
-10752,10880,11008,11136,11264,11392,11520,11648,11776,11904,12032,12160,
-12288,12416,12544,12672,12800,12928,13056,13184,13312,13440,13568,13696,
-13824,13952,14080,14208,14336,14464,14592,14720,14848,14976,15104,15232,
-15360,15488,15616,15744,15872,16000,16128,16256,
-};
-static const uint32_t mdkit_pi_ma_word4_value[128]={
-9489941,9490275,9490609,9490943,9491277,9491611,9492056,9492390,9492835,9493280,9493725,9494171,
-9494616,9495172,9495729,9496285,9496842,9497510,9498066,9498734,9499513,9500181,9500960,9501739,
-9502629,9503520,9504410,9505300,9506302,9507415,9508528,9509641,9510754,9512089,9513314,9514761,
-9516096,9517654,9519212,9520771,9522440,9524221,9526113,9528005,9530119,9532234,9534349,9536686,
-9539135,9541694,9544254,9547037,9549930,9552935,9556052,9559391,9562841,9566402,9570186,9574082,
-9578200,9582540,9586992,9591667,9596564,9601683,9607026,9612590,9618489,9624499,9630954,9637632,
-9644533,9651878,9659446,9667349,9675696,9684377,9693392,9702852,9712758,9723108,9733904,9745145,
-9756943,9769296,9782207,9795563,9809697,9824277,9839636,9855663,9872357,9889831,9908084,9927115,
-9947038,9967739,9989442,10012146,10035741,10060449,10086159,10113093,10141251,10170522,10201128,10233071,
-10266460,10301296,10337578,10375419,10414930,10456221,10499293,10544145,10590890,10639749,10690612,10743701,
-10799015,10856667,10916767,10979427,11044647,11112650,11183435,11257113,
-};
-static const uint32_t mdkit_pi_ma_word4_delta[128]={
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,0,0,0,0,
-0,0,0,0,0,0,0,0,
-};
-static uint32_t mdkit_pi_ma_word4(unsigned raw){
- unsigned low=0,high=128;
- while(low+1<high){unsigned mid=(low+high)/2;if(mdkit_pi_ma_word4_start[mid]<=raw)low=mid;else high=mid;}
- return (mdkit_pi_ma_word4_value[low]+mdkit_pi_ma_word4_delta[low]*(raw-mdkit_pi_ma_word4_start[low]))&0xffffff;
 }
 static const uint32_t mdkit_pi_ma_gain[16384]={
 8386816,7949520,7552768,7196560,6872208,6573920,6301696,6049744,
@@ -2621,8 +2578,9 @@ out[0]=mdkit_pi_ma_word0((unsigned)(128*k[0]));
 out[1]=mdkit_pi_ma_gain[((unsigned)k[0])*128+(unsigned)k[2]];
 out[2]=mdkit_pi_ma_word2((unsigned)(128*k[1]));
 out[3]=mdkit_pi_ma_word3((unsigned)(128*k[2]));
-out[4]=mdkit_pi_ma_word4((unsigned)(128*k[4]));
-out[5]=6342141;
+const int32_t h=(int32_t)(mdkit_law_decay[(unsigned)(128*k[4])>>8]>>8);
+out[4]=(uint32_t)((mdkit_law_ma_freq[(unsigned)(128*k[3])>>7]*h)>>8)&0xffffff;
+out[5]=(uint32_t)((h*h)>>7)&0xffffff;
 }
 
 
@@ -2715,7 +2673,8 @@ static void ma_render(void *state, float *out, unsigned frames) {
         ma_activate(s);
       if (e & MDKIT_PI_TRIGGER)
         s->envelope = 0x66666;
-      ma_block(s);
+      if (s->events.triggered)
+        ma_block(s);
       s->pos = 0;
     }
     unsigned n = 32 - s->pos;
@@ -2728,7 +2687,35 @@ static void ma_render(void *state, float *out, unsigned frames) {
   }
 }
 static const char *const names[] = {"GRNS", "DEC", "GLEN", "SIZE", "HARD"};
+static void pi_latch(void *state)
+{
+  mdkit_pi_ma *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  ma_packet(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  ma_target(state, i, v);
+  if (!((mdkit_pi_ma *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_ma *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    ma_packet(s);
+}
 const mdkit_voice mdkit_voice_pi_ma = {
-    "PI-MA", 68,        5,          names,    sizeof(mdkit_pi_ma),
-    ma_init, ma_target, ma_trigger, ma_render, mdkit_pi_ma_defaults
+    "PI-MA", 68, 5, names, sizeof(mdkit_pi_ma), ma_init, pi_set, ma_trigger, ma_render, mdkit_pi_ma_defaults, pi_idle, pi_latch
 };

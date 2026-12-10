@@ -12,13 +12,16 @@
 //   MOD   MSRC  MFRQ  TUNE
 // One oscillator at the played pitch, and a second, the modulator, at MFRQ's
 // frequency, the same on every key (or at the previous note's pitch, MSRC =
-// PRCH). WAVE picks triangle, saw, pulse, the mixed wave or noise; MOD rings
-// the triangles of the two, or syncs the modulator's wave to the oscillator,
-// or both. Pulse
-// width is symmetric about PW 64, which is a silent full-width pulse; PWAD
-// sweeps it at a steady rate, from PW at each note when PWRS is on. The
-// edges are band-limited (polyBLEP); the Monomachine's gentle top-end roll-off
-// follows, two one-pole low-passes at 6 kHz.
+// PREV, or at another channel's pitch, MSRC = CH1-CH8). WAVE picks triangle,
+// saw, pulse, the mixed wave or noise; MOD rings the triangles of the two, or syncs the modulator's wave to the oscillator,
+// or both. Pulse width is symmetric about PW 64; PWAD sweeps it at a steady
+// rate, from PW at each note when PWRS is on. The pulse is the Monomachine's
+// comparator on the rising phase: low, then high for (1 - w) / 2 of the cycle
+// (w = 0 at PW 0, 1 at PW 64) after a rise over 1/128 of it, so its mean is
+// -w; at PW 64 only a thin spike is left. The edges are band-limited
+// (polyBLEP); two biquads follow, standing in for the Monomachine's
+// decimating filter: a -2.9 dB dip at 4.6 kHz and a resonant low-pass at
+// 13 kHz.
 namespace md {
 namespace sid_6581 {
 struct State {
@@ -28,9 +31,11 @@ struct State {
     i32 noise;      // the noise sample held, Q29
     u32 seed;
     u32 sweep;      // PWAD's offset to PW, 2^32 = 128 steps of PW
-    u32 source;     // MSRC = PRCH: the previous note's pitch
+    u32 source;     // MSRC = PREV: the pitch of the note before this one
+    u32 last;       // the pitch of the note started last, 0 before the first
+    u32 owed;       // last is the next block's pitch: a replayed trigger renders the old pitch
     i32 held;       // the output one sample behind, with its edge corrections
-    i32 low1, low2; // the roll-off
+    i32 x1, x2, m1, m2, y1, y2;   // the biquads' input, middle and output histories
     i32 ring_high;  // the ring product's high-pass
     u32 fresh;      // a note has started and render has not yet run
 };
@@ -54,12 +59,17 @@ const u32 middle_c = 25479004u;
 const i32 ratio_span = 260096, ratio_low = 65536;   // 127 steps of 1/32 octave
 // The ring: (a + b + 1.1 HP(a b)) at 0.25, its product through a 200 Hz high-pass.
 const i32 ring_level = 530428000, ring_product = 0x46666666, ring_highpass = 61190000;
-// MIX: 0.438 (w - 0.292) of a raised-cosine hump centred at 0.8 of the cycle,
-// 0.3 either side, rippled ten times a cycle; nothing in the first half.
-const u32 mix_centre = 3435973837u, mix_width = 1288490189u;
-const i32 mix_scale = 940823645, mix_mean = 313468000;   // 0.438 Q31; 0.292 Q30
-// The roll-off: 1 - e^(-2 pi 6000 / 44100), Q31.
-const i32 roll_off = 1233733000;
+// MIX: a 6581 pulse+saw combined wave, PW 0xB80, from the pulldown model
+// (an average chip's fit), tabulated once.
+const unsigned mix_pw = 0xb80;
+const double mix_theta = 1.09394681, mix_top = 1.42332006, mix_pulse = 3.44251633;
+const double mix_up = 0.0797301158, mix_down = 0.102444135;
+// The biquads (RBJ, Q30: b0 b1 b2 a1 a2): peaking -2.9 dB at 4.6 kHz Q 0.6,
+// low-pass at 13 kHz Q 1.1.
+const i32 dip[5] = {959426628, -1063984259, 382613707, -1063984259, 268298511};
+const i32 top[5] = {477462429, 954924858, 477462429, 415083293, 421024599};
+// The pulse's rise: half of it, 1/256 of the cycle.
+const u32 half_rise = 0x1000000u;
 
 inline u32 step127(i32 slot) { return static_cast<u32>(md::positive(slot)) >> 24; }
 inline u32 choice(i32 slot, u32 count) { return step127(slot) * count >> 7; }
@@ -77,32 +87,69 @@ inline i32 fraction(u32 num, u32 den) {
 
 inline i32 triangle(u32 p) { return static_cast<i32>(((p & 0x80000000u) ? ~p : p) >> 1) - unit; }
 inline i32 sawtooth(u32 p) { return unit - static_cast<i32>(p >> 2); }   // falling, as the Monomachine's
-// Zero-mean pulse, high for `duty` of the cycle (2^32 = all).
-inline i32 pulse_high(u32 duty) { return static_cast<i32>((0u - duty) >> 2); }
-inline i32 pulse_low(u32 duty) { return -static_cast<i32>(duty >> 2); }
+// The pulse: -unit, then `high` from `edge` to the cycle's end.
+struct Pulse {
+    u32 edge;
+    i32 high;
+};
+inline i32 pulse_at(u32 p, const Pulse& pulse) { return p >= pulse.edge ? pulse.high : -unit; }
 
-inline i32 mixed(u32 p) {
-    if (p < 0x80000000u) return opxy::q31::half(multiply(-mix_mean, mix_scale));   // the mean, taken off (Q29)
-    const u32 away = p > mix_centre ? p - mix_centre : mix_centre - p;
-    i32 w = 0;
-    if (away < mix_width) {
-        // hump = 1 - away / 0.3, Q31; raised = (1 - cos(pi hump)) / 2.
-        const i32 hump = md::one - md::gain(multiply(static_cast<i32>(away >> 1), 1789569707), 2);
-        const i32 c = md::sine(static_cast<u32>(hump) + 0x40000000u);
-        const i32 raised = opxy::q31::half(md::one) - opxy::q31::half(c);
-        // ripple 1 - cos(2 pi 10 (u - 0.8)) / 2, Q30.
-        const i32 r = md::sine((p - mix_centre) * 10u + 0x40000000u);
-        const i32 ripple = 0x40000000 - opxy::q31::half(opxy::q31::half(r));
-        w = multiply(raised, ripple);   // Q30
+// The 4096 phases' MIX wave, Q29, DC removed. The firmware builds it at boot
+// (init_tables: ~2 ms, too long for a render); hosts get it at first use.
+inline const i32* mix_table() {
+    static i32 table[4096];
+    static bool built = false;
+    if (built) return table;
+    double weight[12][12], total[12];
+    for (int i = 0; i < 12; ++i) {
+        total[i] = 0;
+        for (int j = 0; j < 12; ++j) {
+            const int k = j > i ? j - i : i - j;
+            weight[i][j] = j == i ? 0.0 : 1.0 / (1.0 + k * (j > i ? mix_up : mix_down));
+            total[i] += weight[i][j];
+        }
     }
-    return opxy::q31::half(multiply(w - mix_mean, mix_scale));   // Q29
+    // Each bit's zero-weight share splits into its low and high six raw bits.
+    double part[12][2][64];
+    for (int i = 0; i < 12; ++i)
+        for (int half = 0; half < 2; ++half)
+            for (unsigned m = 0; m < 64; ++m) {
+                double zero = 0;
+                for (int k = 0; k < 6; ++k) {
+                    const int j = half * 6 + k;
+                    if (j == i) continue;
+                    zero += weight[i][j] * (1.0 - ((m >> k) & 1 ? (j == 11 ? mix_top : 1.0) : 0.0));
+                }
+                part[i][half][m] = zero;
+            }
+    unsigned top8[4096];
+    double sum = 0;
+    for (unsigned a = 0; a < 4096; ++a) {
+        unsigned out = 0;
+        if (a >= mix_pw) {
+            for (int i = 0; i < 12; ++i) {
+                if (!((a >> i) & 1)) continue;
+                const double zero = part[i][0][a & 63] + part[i][1][a >> 6];
+                // One entry sits 1e-6 from the threshold: keep double.
+                if (1.0 - (zero - mix_pulse) / total[i] > mix_theta) out |= 1u << i;
+            }
+        }
+        top8[a] = out >> 4;
+        sum += top8[a];
+    }
+    const double mean = sum / 4096;
+    for (unsigned a = 0; a < 4096; ++a)
+        table[a] = static_cast<i32>((top8[a] - mean) * 2.0 * unit / 255.0);
+    built = true;
+    return table;
 }
+inline i32 mixed(u32 p) { return mix_table()[p >> 20]; }
 
-inline i32 wave_at(u32 wave, u32 p, u32 duty) {
+inline i32 wave_at(u32 wave, u32 p, const Pulse& duty) {
     switch (wave) {
     case tri: return triangle(p);
     case saw: return sawtooth(p);
-    case pulse: return p < duty ? pulse_high(duty) : pulse_low(duty);
+    case pulse: return pulse_at(p, duty);
     default: return mixed(p);
     }
 }
@@ -114,42 +161,78 @@ inline void blep(i32 h, i32 x, i32& now, i32& before) {
     now -= multiply(opxy::q31::half(h), multiply(rest, rest));
     before += multiply(opxy::q31::half(h), multiply(x, x));
 }
+
+inline i32 biquad(const i32* c, i32 x, i32 x1, i32 x2, i32 y1, i32 y2) {
+    const long long acc = static_cast<long long>(c[0]) * x + static_cast<long long>(c[1]) * x1 +
+                          static_cast<long long>(c[2]) * x2 - static_cast<long long>(c[3]) * y1 -
+                          static_cast<long long>(c[4]) * y2;
+    return static_cast<i32>(acc >> 30);
 }
+}
+
+inline void init_tables() { mix_table(); }
 
 inline void reset(State& s, Common&, u32 owner) {
     s.phase = s.mod_phase = s.noise_phase = 0;
     s.noise = 0;
     s.seed = 0x9e3779b9u ^ (owner * 0x85ebca6bu);
     s.sweep = 0;
-    s.source = 0;
-    s.held = s.low1 = s.low2 = s.ring_high = 0;
+    s.source = s.last = s.owed = 0;
+    s.held = s.x1 = s.x2 = s.m1 = s.m2 = s.y1 = s.y2 = s.ring_high = 0;
     s.fresh = 0;
 }
 
 inline void trigger(State& s, Common&) { s.fresh = 1; }
 
-inline void render(State& s, Common& common, opxy::Output out, const i32* slots, opxy::Pitch pitch) {
-    if (s.fresh) {
-        s.fresh = 0;
-        // PWRS: the sweep starts from PW at each note.
-        if (step127(slots[PWRS]) >= 64) s.sweep = 0;
-        // PRCH: the note started before this one is the modulator.
-        s.source = common.previous_pitch ? common.previous_pitch : pitch[0];
-        common.previous_pitch = pitch[0];
+// The pulse for PW plus the sweep: `apart` = (1 - w) of 2^31, the high part
+// of the cycle. The rise as a step at its middle, with its area: near w = 1
+// it is cut short by the cycle's end, which then holds only part of it.
+inline Pulse pulse_of(i32 pw, u32 sweep) {
+    const u32 width = (static_cast<u32>(multiply(md::positive(pw), 0x7f000000)) << 1) + sweep;   // 2^32 = 128
+    const u32 apart = width >= 0x80000000u ? width - 0x80000000u : 0x80000000u - width;
+    Pulse duty;
+    if (apart >= half_rise) {
+        duty.edge = 0u - apart;
+        duty.high = unit;
+    } else {
+        duty.edge = 0u - ((apart + half_rise) >> 1);
+        duty.high = static_cast<i32>(apart << 5);   // unit x apart / half_rise
     }
+    return duty;
+}
+
+inline void render(State& s, Common& common, opxy::Output out, const i32* slots, opxy::Pitch pitch) {
+    // PWRS: the sweep starts from PW at each note; a note landing inside the
+    // block (common.trigger_at) restarts it from that frame.
+    const bool restart = s.fresh && step127(slots[PWRS]) >= 64;
+    const unsigned bend = restart ? common.trigger_at : opxy::block_frames;
+    if (s.owed) {
+        s.owed = 0;
+        if (!s.last) s.source = pitch[0];
+        s.last = pitch[0];
+    }
+    if (s.fresh) {
+        s.source = s.last ? s.last : pitch[0];
+        if (common.trigger_at) s.owed = 1;
+        else s.last = pitch[0];
+    }
+    s.fresh = 0;
+    if (restart && !bend) s.sweep = 0;
     const u32 wave = choice(slots[WAVE], 5), mod = choice(slots[MOD], 4);
     const i32 tune = multiply(md::positive(slots[TUNE]), tune_span) - tune_low;
     const u32 inc = md::transpose(pitch[0], tune);
-    const u32 mod_inc = choice(slots[MSRC], 2) ? s.source
+    // MSRC: 56-63 PREV, 64-127 CH1-CH8 (the engine's source_pitch, 0 for none), else MFRQ's.
+    const u32 pick = step127(slots[MSRC]);
+    const u32 mod_inc = pick >= 64 && common.source_pitch ? common.source_pitch
+        : pick >= 56 && pick < 64 ? s.source
         : md::transpose(middle_c, multiply(md::positive(slots[MFRQ]), ratio_span) - ratio_low);
-    // PW: symmetric about 64, duty 1 - |PW + sweep - 64| / 128: 0.5 at 0 and 127, full at 64.
+    // PW: symmetric about 64.
     const i32 rate = md::table9(sweep_rate, slots[PWAD]);
     if (rate) s.sweep += static_cast<u32>(rate) * opxy::block_frames;
     else s.sweep = 0;
-    const u32 width = (static_cast<u32>(multiply(md::positive(slots[PW]), 0x7f000000)) << 1) + s.sweep;   // 2^32 = 128
-    const u32 apart = width >= 0x80000000u ? width - 0x80000000u : 0x80000000u - width;
-    const bool silent = apart < 0x100u;   // a full-width pulse: nothing to hear
-    const u32 duty = silent ? 0xffffff00u : 0u - apart;
+    Pulse duty = pulse_of(slots[PW], s.sweep);
+    if (bend < opxy::block_frames) s.sweep = rate ? static_cast<u32>(rate) * opxy::block_frames : 0;
+    const Pulse restarted = pulse_of(slots[PW], s.sweep);
 
     const bool synced = mod == sync || mod == ring_sync, ringing = mod == ring || mod == ring_sync;
     // The wave heard: the oscillator's, or the modulator's when it is synced.
@@ -158,6 +241,7 @@ inline void render(State& s, Common& common, opxy::Output out, const i32* slots,
     const i32 level = ringing ? ring_level : md::one;
 
     for (unsigned i = 0; i < opxy::block_frames; ++i) {
+        if (i == bend) duty = restarted;
         i32 now = 0, before = 0;
         const u32 p = s.phase + inc;
         const bool wrapped = p < s.phase;
@@ -195,22 +279,28 @@ inline void render(State& s, Common& common, opxy::Output out, const i32* slots,
             s.noise_phase = n;
             v = s.noise;
         } else {
-            v = wave == pulse && silent ? 0 : wave_at(wave, q, duty);
+            v = wave_at(wave, q, duty);
             // The heard wave's own edges, when the sync did not just reset it.
             const bool own = !(synced && wrapped) && q < last;   // it wrapped by itself
             if (wave == saw && own) blep(2 * unit, fraction(q, heard_inc), now, before);
-            if (wave == pulse && !silent) {
-                const i32 rise = pulse_high(duty) - pulse_low(duty);
-                if (own) blep(rise, fraction(q, heard_inc), now, before);
-                if (!(synced && wrapped) && q - duty < heard_inc) blep(-rise, fraction(q - duty, heard_inc), now, before);
+            if (wave == pulse) {
+                const i32 rise = duty.high + unit;
+                if (own) blep(-rise, fraction(q, heard_inc), now, before);
+                if (!(synced && wrapped) && q - duty.edge < heard_inc) blep(rise, fraction(q - duty.edge, heard_inc), now, before);
             }
         }
         v = multiply(v, level) + now;
         const i32 sample = s.held + before;
         s.held = v;
-        s.low1 += multiply(sample - s.low1, roll_off);
-        s.low2 += multiply(s.low1 - s.low2, roll_off);
-        out[i] = md::finish(s.low2);
+        const i32 m = biquad(dip, sample, s.x1, s.x2, s.m1, s.m2);
+        const i32 y = biquad(top, m, s.m1, s.m2, s.y1, s.y2);
+        s.x2 = s.x1;
+        s.x1 = sample;
+        s.m2 = s.m1;
+        s.m1 = m;
+        s.y2 = s.y1;
+        s.y1 = y;
+        out[i] = md::finish(y);
     }
 }
 }

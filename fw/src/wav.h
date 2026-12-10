@@ -21,7 +21,11 @@ struct wav_info {
     uint8_t bits;           /* container bits per sample: 8, 16, 24, 32 */
     uint8_t block;          /* bytes per frame */
     uint8_t is_float;       /* IEEE float (32-bit) */
+    uint32_t frame_points;  /* a `clm ` chunk's frame size (wavetable files), else 0 */
 };
+
+/* Chunks wav_parse walks, before the data chunk, looking for `clm `. */
+#define WAV_CHUNKS_MAX 64
 
 /* Reads n bytes at off into buf; returns the count read (short at EOF). */
 typedef uint32_t (*wav_read_fn)(void *ctx, uint32_t off, void *buf, uint32_t n);

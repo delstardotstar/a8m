@@ -12,7 +12,7 @@
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_rs_defaults[MDKIT_MAX_CONTROLS] = {
-    90, 48, 64, 64, 64, 64, 64, 64
+    96, 48, 64, 64, 64, 64, 0, 0
 };
 
 
@@ -2917,7 +2917,37 @@ static void rs_block(mdkit_pi_rs*s){
 #endif
  drum_modes(s,drum_coefficients(s,y[0xfe]));
 }
-static void rs_render(void*state,float*out,unsigned frames){mdkit_pi_rs*s=state;while(frames){if(s->pos==32){unsigned e=mdkit_events_boundary(&s->clock,&s->events,0);if(e&MDKIT_PI_PUBLISH)rs_controls(s);if(e&MDKIT_PI_FIRST)rs_activate(s);if(e&MDKIT_PI_TRIGGER){s->phase_hi=0x144cb2;s->phase_lo=s->rattle_gate=0;s->excitation_fast=s->excitation_slow=s->rattle_tension=s->rattle_threshold=0x7fffff;}rs_block(s);s->pos=0;}unsigned n=32-s->pos;if(n>frames)n=frames;mdkit_pi_out(out, s->block + s->pos, n, s->events.triggered);   /* local: NEON (LOCAL_CHANGES) */frames-=n;out+=n;s->pos+=n;}}
+static void rs_render(void*state,float*out,unsigned frames){mdkit_pi_rs*s=state;while(frames){if(s->pos==32){unsigned e=mdkit_events_boundary(&s->clock,&s->events,0);if(e&MDKIT_PI_PUBLISH)rs_controls(s);if(e&MDKIT_PI_FIRST)rs_activate(s);if(e&MDKIT_PI_TRIGGER){s->phase_hi=0x144cb2;s->phase_lo=s->rattle_gate=0;s->excitation_fast=s->excitation_slow=s->rattle_tension=s->rattle_threshold=0x7fffff;}if(s->events.triggered)rs_block(s);s->pos=0;}unsigned n=32-s->pos;if(n>frames)n=frames;mdkit_pi_out(out, s->block + s->pos, n, s->events.triggered);   /* local: NEON (LOCAL_CHANGES) */frames-=n;out+=n;s->pos+=n;}}
 static const char*const names[]={"PTCH","DEC","HARD","RING","RVOL","RDEC"};
-const mdkit_voice mdkit_voice_pi_rs={"PI-RS",69,6,names,sizeof(mdkit_pi_rs),rs_init,rs_target,rs_trigger,rs_render, mdkit_pi_rs_defaults
+static void pi_latch(void *state)
+{
+  mdkit_pi_rs *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  rs_controls(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  rs_target(state, i, v);
+  if (!((mdkit_pi_rs *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_rs *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    rs_controls(s);
+}
+const mdkit_voice mdkit_voice_pi_rs = {
+    "PI-RS", 69, 6, names, sizeof(mdkit_pi_rs), rs_init, pi_set, rs_trigger, rs_render, mdkit_pi_rs_defaults, pi_idle, pi_latch
 };

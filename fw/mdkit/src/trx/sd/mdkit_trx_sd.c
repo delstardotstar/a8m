@@ -2,12 +2,13 @@
  * TRX-SD standalone synthesis voice.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_sd.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_sd_defaults[MDKIT_MAX_CONTROLS] = {
-    35, 7, 0, 64, 127, 0, 100, 90
+    64, 32, 0, 64, 64, 64, 64, 0
 };
 #define trx_sd_MD_MASK24 UINT32_C(0xffffff)
 #define trx_sd_MD_MASK48 UINT64_C(0xffffffffffff)
@@ -176,15 +177,7 @@ static inline double trx_sd_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_sd_trx_model_offset_a_c[30]={-232.399680398,153.649305252,-56.7606534091,23.5448649658,-10.6578480114,4.79767127404,-81.056751598,22.7077837039,-2.96244673295,0.299532376803,0.0532892400568,-0.0105212089343,-39.1668372957,14.9894597998,-2.21767366486,0.405478971463,-0.0117738691504,0.138342962517,-15.9882689259,7.39288842873,-1.35951208431,0.190096146761,0.00637058241878,-0.116429618127,-5.5138140884,3.0706297243,-0.547032748071,0.15553066531,0.0144368154093,-0.0443455945788};
-static const double trx_sd_trx_model_offset_b_c[13]={-357.643862343,-265.373321533,59.3405978631,-17.7956076723,5.97881763422,-2.11982610249,0.784178870543,-0.267558388544,0.0889657720231,0.0650633677486,0.00493977326511,-0.0123225741715,-0.021290158449};
-static inline int trx_model_offset(unsigned i) {
-    if(i>=128) return (int)trx_model_round(trx_sd_trx_model_cheb(trx_sd_trx_model_offset_b_c,13,2.0*(i-128)/127.0-1.0));
-    unsigned part=i<8?0:i<16?1:i<32?2:i<64?3:4;
-    static const unsigned trx_sd_bounds[]={0,8,16,32,64,128};
-    unsigned lo=trx_sd_bounds[part],hi=trx_sd_bounds[part+1];
-    return (int)trx_model_round(trx_sd_trx_model_cheb(trx_sd_trx_model_offset_a_c+part*6,6,2.0*(i-lo)/(hi-lo-1)-1.0));
-}
+static inline int trx_model_offset(unsigned i) { return mdkit_law_trx_offset[i]; }
 static uint32_t trx_sd_trx_model_memory_calc(unsigned i) {
     if(i<256) return (uint32_t)trx_model_offset(i)&0xffffffu;
     unsigned x=i<4352?i-256:i-4352;
@@ -202,87 +195,12 @@ static inline uint32_t trx_sd_trx_model_memory(unsigned i) {
 static uint32_t trx_sd_sd_norm(unsigned i){return trx_sd_trx_model_memory(0x900+i);}
 static uint32_t trx_sd_sd_filter(unsigned i){return trx_sd_trx_model_memory(0x1900+i);}
 
-static double trx_sd_attack_exp(double x) {
-    const double ln2=0.693147180559945309417232121458;
-    int n=(int)(x/ln2+(x<0?-0.5:0.5));double r=x-n*ln2,term=1.0,sum=1.0;
-    for(unsigned k=1;k<=18;++k){term*=r/(double)k;sum+=term;}
-    while(n>0){sum*=2.0;--n;}while(n<0){sum*=0.5;++n;}return sum;
-}
-/* Broadband transient: a deterministic integer noise source through a compact
- * Hamming-windowed sinc band-pass, plus sparse filtered grains for the snap.
- * The envelope supplies the short attack and exponential decay. */
-#define TRX_SD_ATTACK_KERNEL 33u
-static const double trx_sd_attack_kernel[TRX_SD_ATTACK_KERNEL]={
-  -0.0001843832816393393,0.0014723283878510715,-0.0026493910779054209,-0.011745544768867078,
-  -0.013873354726815813,-0.003184813103064421,-0.0033587037844761045,-0.038201593087613644,
-  -0.073690215806129833,-0.04900569373979248,0.0072507599852698829,-0.025521868698211495,
-  -0.16767820788667159,-0.21958816027823083,0.022963517906413884,0.44392003913335437,
-  0.65683567882013794,0.44392003913335437,0.022963517906413884,-0.21958816027823083,
-  -0.16767820788667159,-0.025521868698211495,0.0072507599852698829,-0.04900569373979248,
-  -0.073690215806129833,-0.038201593087613644,-0.0033587037844761045,-0.003184813103064421,
-  -0.013873354726815813,-0.011745544768867078,-0.0026493910779054209,0.0014723283878510715,
-  -0.0001843832816393393
-};
-static const uint16_t trx_sd_attack_grain_pos[53]={
-  54,66,78,97,114,129,153,169,182,200,234,257,278,292,304,318,333,349,363,381,394,415,431,465,478,495,
-  515,531,550,563,575,593,608,654,667,679,697,716,761,775,787,817,839,873,888,917,966,990,1005,1117,
-  1181,1315,1376
-};
-static const double trx_sd_attack_grain_amp[53]={
-  -0.61,-0.45,-0.37,0.63,-0.96,0.54,0.6,-1.0,-0.57,-0.47,-0.62,0.76,0.54,-0.76,0.54,-0.55,-0.67,-0.72,
-  -0.53,-0.88,0.49,-0.42,-0.44,0.51,-0.51,0.42,0.71,-0.87,-0.58,0.51,-0.66,-0.41,-0.44,-0.64,-0.41,
-  -0.61,-0.44,-0.51,-0.41,-0.38,-0.54,0.39,-0.53,-0.56,-0.51,-0.57,-0.51,-0.37,-0.51,-0.36,-0.48,-0.37,
-  -0.35
-};
-static uint32_t trx_sd_attack_hash(unsigned i)
-{
-    uint32_t z=(i+1u)*UINT32_C(0x9e3779b1);
-    z^=z>>16; z*=UINT32_C(0x85ebca6b); z^=z>>13; z*=UINT32_C(0xc2b2ae35); z^=z>>16;
-    return z;
-}
-static double trx_sd_attack_envelope(unsigned i)
-{
-    const double i_d=(double)i;
-    const double rise=1.0-((i_d/8.0<50.0)?trx_sd_attack_exp(-i_d/8.0):0.0);
-    const double hold=i_d>512.0?i_d-512.0:0.0;
-    return rise*trx_sd_attack_exp(-hold/850.0);
-}
-static uint32_t sd_attack_calc(unsigned index)
-{
-    static const unsigned prefix=TRX_SD_ATTACK_KERNEL/2u;
-    double sum=0.0;
-    for(unsigned k=0;k<TRX_SD_ATTACK_KERNEL;++k) {
-        int pos=(int)index+prefix-(int)k;
-        if(pos<0)continue;
-        const double u=((double)(trx_sd_attack_hash((unsigned)pos)>>8)/8388608.0)-1.0;
-        sum+=u*trx_sd_attack_kernel[k];
-    }
-    for(unsigned g=0;g<53u;++g) {
-        int local=(int)index-(int)trx_sd_attack_grain_pos[g];
-        if(local<0||local>=(int)TRX_SD_ATTACK_KERNEL)continue;
-        sum+=trx_sd_attack_grain_amp[g]*trx_sd_attack_kernel[local];
-    }
-    sum*=trx_sd_attack_envelope(index);
-    const double scaled=sum*0.5156756282484805*8388608.0;
-    if(scaled>8388607.0)return UINT32_C(0x7fffff);
-    if(scaled<-8388608.0)return UINT32_C(0x800000);
-    return (uint32_t)(int32_t)(scaled+(scaled<0?-0.5:0.5))&UINT32_C(0xffffff);
-}
-/* local: the attack is a pure function of the index (LOCAL_CHANGES); the
- * render reads indices up to 0xfe0 + 31. */
-#define SD_ATTACK_TABLE 4096u
-static uint32_t sd_attack_table[SD_ATTACK_TABLE];
-static void sd_attack_fill(void)
-{
-    static int filled;
-    if (!filled) {
-        for (unsigned k = 0; k < SD_ATTACK_TABLE; ++k) sd_attack_table[k] = sd_attack_calc(k);
-        filled = 1;
-    }
-}
+#include "mdkit_trx_sd_snap.h"
+/* The snap transient (tools/sdsnap.py); the render reads indices up to
+ * 0xfe0 + 31. */
 static uint32_t sd_attack(unsigned index)
 {
-    return index < SD_ATTACK_TABLE ? sd_attack_table[index] : sd_attack_calc(index);
+    return index < 4096u ? (uint32_t)(trx_sd_snap[index] * 256) & UINT32_C(0xffffff) : 0u;
 }
 
 
@@ -313,7 +231,7 @@ static void trx_sd_sd_controls(mdkit_trx_sd *s)
 }
 
 static void trx_sd_sd_init(void *state)
-{mdkit_model_memory_fill(trx_sd_trx_model_memory_calc);sd_attack_fill();
+{mdkit_model_memory_fill(trx_sd_trx_model_memory_calc);
     mdkit_trx_sd *s=state;
 
     trx_sd_md_control_clock_seed(&s->clock,8,mdkit_trx_sd_defaults);
@@ -486,5 +404,32 @@ static void trx_sd_sd_render(void *state,float *out,unsigned frames)
     }
 }
 static const char *const trx_sd_sd_names[8]={"PTCH","DEC","BUMP","BENV","SNAP","TONE","TUNE","CLIP"};
-const mdkit_voice mdkit_voice_trx_sd={"TRX-SD",17,8,trx_sd_sd_names,sizeof(mdkit_trx_sd),trx_sd_sd_init,trx_sd_sd_set_control,trx_sd_sd_trigger,trx_sd_sd_render, mdkit_trx_sd_defaults
+static void trx_latch(void *state)
+{
+  mdkit_trx_sd *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->target_mask & (1u << i))
+      c->target[i] = (float)s->queued_targets[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->target_mask = 0;
+  c->pending_valid = 0;
+  trx_sd_sd_controls(s);
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_sd_sd_set_control(state, i, v);
+  if (!((mdkit_trx_sd *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_sd *s = state;
+  while (blocks--)
+    trx_sd_sd_boundary(s);
+}
+const mdkit_voice mdkit_voice_trx_sd = {
+    "TRX-SD", 17, 8, trx_sd_sd_names, sizeof(mdkit_trx_sd), trx_sd_sd_init, trx_set, trx_sd_sd_trigger, trx_sd_sd_render, mdkit_trx_sd_defaults, trx_idle, trx_latch
 };

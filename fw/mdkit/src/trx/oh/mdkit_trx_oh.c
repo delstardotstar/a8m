@@ -2,12 +2,13 @@
  * TRX-OH standalone synthesis voice.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_oh.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_oh_defaults[MDKIT_MAX_CONTROLS] = {
-    50, 60, 8, 127, 0, 64, 64, 64
+    64, 64, 64, 64, 64, 0, 0, 0
 };
 #define trx_oh_MD_MASK24 UINT32_C(0xffffff)
 #define trx_oh_MD_MASK48 UINT64_C(0xffffffffffff)
@@ -165,7 +166,9 @@ static const uint32_t trx_oh_control_word_9[128]={
  0x000425u,0x00042du,0x000436u,0x00043eu,0x000447u,0x00044fu,0x000458u,0x000460u,
 };
 static void trx_oh_trx_oh_from_knobs(const float k[8],uint32_t p[10]){p[0]=0x000126u;p[1]=trx_oh_control_word_1[(unsigned)k[0]];p[2]=trx_oh_control_word_2[(unsigned)k[3]];p[3]=0x000046u;p[4]=trx_oh_control_word_4[(unsigned)k[4]];p[5]=trx_oh_control_word_5[(unsigned)k[2]];p[6]=0x000046u;p[7]=trx_oh_control_word_7[(unsigned)k[4]];p[8]=0x000001u;p[9]=trx_oh_control_word_9[(unsigned)k[1]];}
-static void trx_oh_oh_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)(raw[i]>>7);trx_oh_trx_oh_from_knobs(k,p);}
+/* Knob index per control: round(lane / 128) for the controls whose upward
+ * settle (lane 128 T - 3) plays as T on the MD, floor for the others. */
+static void trx_oh_oh_convert(const uint32_t raw[8],uint32_t *p){float k[8];for(unsigned i=0;i<8;++i)k[i]=(float)((raw[i]+((0x1eu>>i)&1u)*64u)>>7);trx_oh_trx_oh_from_knobs(k,p);p[9]=raw[1]/15u+37u;}
 
 
 
@@ -197,15 +200,7 @@ static inline double trx_oh_trx_model_cheb(const double *c,unsigned n,double x) 
     return x*b1-b2+c[0];
 }
 #endif
-static const double trx_oh_trx_model_offset_a_c[30]={-232.399680398,153.649305252,-56.7606534091,23.5448649658,-10.6578480114,4.79767127404,-81.056751598,22.7077837039,-2.96244673295,0.299532376803,0.0532892400568,-0.0105212089343,-39.1668372957,14.9894597998,-2.21767366486,0.405478971463,-0.0117738691504,0.138342962517,-15.9882689259,7.39288842873,-1.35951208431,0.190096146761,0.00637058241878,-0.116429618127,-5.5138140884,3.0706297243,-0.547032748071,0.15553066531,0.0144368154093,-0.0443455945788};
-static const double trx_oh_trx_model_offset_b_c[13]={-357.643862343,-265.373321533,59.3405978631,-17.7956076723,5.97881763422,-2.11982610249,0.784178870543,-0.267558388544,0.0889657720231,0.0650633677486,0.00493977326511,-0.0123225741715,-0.021290158449};
-static inline int trx_model_offset(unsigned i) {
-    if(i>=128) return (int)trx_model_round(trx_oh_trx_model_cheb(trx_oh_trx_model_offset_b_c,13,2.0*(i-128)/127.0-1.0));
-    unsigned part=i<8?0:i<16?1:i<32?2:i<64?3:4;
-    static const unsigned trx_oh_bounds[]={0,8,16,32,64,128};
-    unsigned lo=trx_oh_bounds[part],hi=trx_oh_bounds[part+1];
-    return (int)trx_model_round(trx_oh_trx_model_cheb(trx_oh_trx_model_offset_a_c+part*6,6,2.0*(i-lo)/(hi-lo-1)-1.0));
-}
+static inline int trx_model_offset(unsigned i) { return mdkit_law_trx_offset[i]; }
 static uint32_t trx_oh_trx_model_memory_calc(unsigned i) {
     if(i<256) return (uint32_t)trx_model_offset(i)&0xffffffu;
     unsigned x=i<4352?i-256:i-4352;
@@ -383,5 +378,32 @@ static void trx_oh_hat_render(void*state,float*out,unsigned frames)
 {mdkit_trx_oh*s=state;while(frames){if(!s->pos){trx_oh_hat_boundary(s);trx_oh_hat_block(s);}unsigned n=32-s->pos;if(n>frames)n=frames;for(unsigned i=0;i<n;++i)out[i]=s->triggered?((float)trx_oh_md_s24(s->block[s->pos+i])/8388608):0.0f;frames-=n;out+=n;s->pos=(s->pos+n)&31;}}
 static const char*const trx_oh_names[]={"GAP","DEC","HPF","LPF","MTAL"};
 
-const mdkit_voice mdkit_voice_trx_oh={"TRX-OH",23,5,trx_oh_names,sizeof(mdkit_trx_oh),trx_oh_open_init,trx_oh_hat_set,trx_oh_hat_trigger,trx_oh_hat_render, mdkit_trx_oh_defaults
+static void trx_latch(void *state)
+{
+  mdkit_trx_oh *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->target_mask & (1u << i))
+      c->target[i] = (float)s->queued_targets[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->target_mask = 0;
+  c->pending_valid = 0;
+  { uint32_t hold = s->hold_blocks, fade = s->fade_blocks; trx_oh_hat_controls(s); s->hold_blocks = hold; s->fade_blocks = fade; }
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  trx_oh_hat_set(state, i, v);
+  if (!((mdkit_trx_oh *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_oh *s = state;
+  while (blocks--)
+    trx_oh_hat_boundary(s);
+}
+const mdkit_voice mdkit_voice_trx_oh = {
+    "TRX-OH", 23, 5, trx_oh_names, sizeof(mdkit_trx_oh), trx_oh_open_init, trx_set, trx_oh_hat_trigger, trx_oh_hat_render, mdkit_trx_oh_defaults, trx_idle, trx_latch
 };

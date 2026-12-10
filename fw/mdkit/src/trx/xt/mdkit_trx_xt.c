@@ -2,12 +2,13 @@
  * TRX-XT: self-contained drum synthesis.
  */
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include "mdkit_trx_xt.h"
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_trx_xt_defaults[MDKIT_MAX_CONTROLS] = {
-    70, 25, 50, 30, 64, 32, 0, 64
+    64, 48, 48, 102, 64, 0, 0, 0
 };
 
 
@@ -141,15 +142,10 @@ static inline unsigned xt_trx_events_boundary(mdkit_control_clock *c,xt_trx_even
     }
     ++c->block;return result;
 }
-static uint32_t xt_decay_curve(unsigned i){ const double x=(double)i/219.0; static const double c[6]={14.467910447906096,-7.4066087405781262,-0.052968758469959625,0.13694595389014988,-0.17787137866263228,0.085317261378326167}; double y=c[5]; for(unsigned j=5;j>0;--j)y=y*x+c[j-1]; y=8388608.0-xt_local_exp2(y); return (uint32_t)(y+0.5)&MD_MASK24;}
-static uint32_t xt_pitch_curve(unsigned i){ const double x=(double)i/255.0; static const double c[9]={3451.8388775740218,4767.739934752587,3832.3497931722413,-10864.032250908889,72220.033763494779,-183399.61066252604,236597.95525707773,-150740.20234588569,37864.477974669062}; double y=c[8]; for(unsigned j=8;j>0;--j)y=y*x+c[j-1]; return (uint32_t)(y+0.5)&MD_MASK24;}
-static void trx_xt_packet(const float k[8],uint32_t o[9]){unsigned r[8];for(unsigned j=0;j<8;++j)r[j]=(unsigned)(128.0f*k[j]);o[0]=xt_decay_curve((r[1]*220u)>>14);o[1]=xt_pitch_curve(r[0]>>6);o[2]=(r[2]+3u)>>6;o[3]=(8388607u-384u*r[5])&MD_MASK24;o[4]=(8388609u+384u*r[5])&MD_MASK24;o[5]=(r[6]*r[6]>>14)*2u;o[6]=8134709u+15u*r[3];o[7]=8388607u-256u*r[4];o[8]=4194304u+256u*r[4];}
-static uint32_t xt_attack_shape(unsigned i){double y=0.0;
-if(i>=0u && i<=6u){const double x=2.0*(double)(i-0u)/6.0-1.0; static const double c[5]={0.0017012558974228886,-0.0041945321219307944,-0.014148018576882082,0.014694213867187488,0.023370916193181802};y=c[4];for(unsigned j=4;j>0;--j)y=y*x+c[j-1];}
-if(i>=7u && i<=20u){const double x=2.0*(double)(i-7u)/13.0-1.0; static const double c[6]={0.66287943720817577,0.23311627795083575,-0.16599457308570337,0.031680977565955351,-0.033257104974378879,0.029794606834003201};y=c[5];for(unsigned j=5;j>0;--j)y=y*x+c[j-1];}
-if(i>=21u && i<=42u){const double x=2.0*(double)(i-21u)/21.0-1.0; static const double c[6]={0.60274863826645009,-0.14332686830375449,0.016926911678009728,-0.015464608944364773,-0.017866523306929595,0.006407685569027508};y=c[5];for(unsigned j=5;j>0;--j)y=y*x+c[j-1];}
-if(i>=43u && i<=63u){const double x=2.0*(double)(i-43u)/20.0-1.0; static const double c[5]={0.20440087120452702,-0.20162783189895792,0.014287060998893153,-0.0058353943332422435,0.004169423639191829};y=c[4];for(unsigned j=4;j>0;--j)y=y*x+c[j-1];}
-int64_t w=(int64_t)(y*8388608.0+(y<0?-0.5:0.5));return (uint32_t)w&MD_MASK24;}
+static uint32_t xt_pitch_curve(unsigned i){ const unsigned d=i+96u; return (uint32_t)mdkit_law_pitch[d&127u]<<(d>>7); }
+static void trx_xt_packet(const float k[8],uint32_t o[9]){unsigned r[8];for(unsigned j=0;j<8;++j)r[j]=(unsigned)(128.0f*k[j]);o[0]=mdkit_law_decay[200u+((r[1]*220u)>>14)];o[1]=xt_pitch_curve(r[0]>>6);o[2]=(r[2]+3u)>>6;o[3]=(8388607u-384u*r[5])&MD_MASK24;o[4]=(8388609u+384u*r[5])&MD_MASK24;o[5]=(r[6]*r[6]>>14)*2u;o[6]=8134709u+15u*r[3];o[7]=8388607u-256u*r[4];o[8]=4194304u+256u*r[4];}
+#include "mdkit_trx_xt_rec.h"
+static uint32_t xt_attack_shape(unsigned i){return i<64u?(uint32_t)trx_xt_rec[i]&MD_MASK24:0;}
 
 
 
@@ -335,8 +331,35 @@ static const char *const xt_trx_xt_control_names[MDKIT_TRX_XT_CONTROLS] = {
     "PTCH", "DEC", "RAMP", "RDEC", "DAMP", "DIST", "DTYP"
 };
 
+static void trx_latch(void *state)
+{
+  mdkit_trx_xt *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  xt_build_controls(s, 0);
+}
+static void trx_set(void *state, unsigned i, unsigned v)
+{
+  xt_trx_xt_set_control(state, i, v);
+  if (!((mdkit_trx_xt *)state)->clock.block)
+    trx_latch(state);
+}
+static void trx_idle(void *state, unsigned blocks)
+{
+  mdkit_trx_xt *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= xt_trx_events_boundary(&s->clock, &s->events, 0) & MDKIT_TRX_PUBLISH;
+  if (published)
+    xt_build_controls(s, 0);
+}
 const mdkit_voice mdkit_voice_trx_xt = {
-    "TRX-XT", 18u, MDKIT_TRX_XT_CONTROLS, xt_trx_xt_control_names,
-    sizeof(mdkit_trx_xt),
-    xt_trx_xt_init, xt_trx_xt_set_control, xt_trx_xt_trigger, xt_trx_xt_render, mdkit_trx_xt_defaults
+    "TRX-XT", 18u, MDKIT_TRX_XT_CONTROLS, xt_trx_xt_control_names, sizeof(mdkit_trx_xt), xt_trx_xt_init, trx_set, xt_trx_xt_trigger, xt_trx_xt_render, mdkit_trx_xt_defaults, trx_idle, trx_latch
 };

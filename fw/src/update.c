@@ -5,6 +5,7 @@
 #include "hw.h"
 #include "mmc.h"
 #include "diag.h"
+#include "appid.h"
 #include "audio.h"
 #include "storage.h"
 #include "samples.h"
@@ -13,71 +14,40 @@
 #include "gfx.h"
 #include "oled.h"
 
-#define SRC         "1:app"
 #define DST_NEW     "0:app.new"
 #define DST         "0:app"
 #define DST_BAK     "0:app.bak"
 
-#define LOAD_ADDRESS    0x80000000u
 #define MIN_BYTES       0x100u
 #define MAX_BYTES       (16u << 20)
-#define VERSION_AT      (8u + 0x40u)    /* fw_version (main.c, link.ld) */
 #define CHUNK           32768u
 #define BUDGET_US       20000u
 #define RESET_WAIT_US   1000000u
 #define PRM_RSTCTRL     0x44e00f00u
 #define RST_GLOBAL_COLD_SW 2u     /* what stock uses for its reboot (seen in the emulator) */
-
-/* Stock builds by length and CRC-32 of the whole file. */
-static const struct { uint32_t len, crc; const char *name; } stock_builds[] = {
-    { 637648u, 0x1f76d6bdu, "STOCK 3.04" },
-    { 637520u, 0xc2be1e3cu, "STOCK 3.02" },
-    { 637296u, 0xc0422d65u, "STOCK 3.00" },
-};
+#define MAX_FILES       32
+#define NAME_LEN        48
 
 const char *update_error;
-static int state = UPD_IDLE, kind;
-static uint32_t len, done, want_crc;
-static char found[32];
+static int state = UPD_IDLE, nfiles, sel;
+static uint32_t len, done, want_crc, copy_crc;
+static char names[MAX_FILES][NAME_LEN], cur[NAME_LEN], src[3 + NAME_LEN];
+static uint32_t sizes[MAX_FILES], stamps[MAX_FILES];
+
+/* Each file's fingerprint, read once per page visit and kept by name, size
+ * and date/time. */
+static struct {
+    char name[NAME_LEN];
+    uint32_t size, stamp;
+    int used;
+    struct appid id;
+} seen[MAX_FILES];
+static int seen_next;
 static FIL fi, fo;
 static int fi_open, fo_open;
 static FATFS som;
 static uint8_t buf[CHUNK] __attribute__((aligned(64)));
-
-/* Scan: CRC of the whole file, CRC of the payload but its last word, the
- * header, the version text, the check block's magic and the last word. */
-static uint32_t crc_all, crc_body, hdr[2], magic, last;
-static char version[32];
-
-static uint32_t crc_table[256];
-
-static uint32_t crc_update(uint32_t c, const uint8_t *p, uint32_t n)
-{
-    if (!crc_table[1]) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t v = i;
-            for (int k = 0; k < 8; k++) {
-                v = (v >> 1) ^ (0xedb88320u & -(v & 1u));
-            }
-            crc_table[i] = v;
-        }
-    }
-    c = ~c;
-    while (n--) {
-        c = crc_table[(c ^ *p++) & 0xff] ^ (c >> 8);
-    }
-    return ~c;
-}
-
-/* The bytes of [at, at + n) that lie in the chunk read at offset off. */
-static void capture(void *dst, uint32_t at, uint32_t n, uint32_t off, const uint8_t *p, uint32_t got)
-{
-    for (uint32_t i = 0; i < n; i++) {
-        if (at + i >= off && at + i < off + got) {
-            ((uint8_t *)dst)[i] = p[at + i - off];
-        }
-    }
-}
+static struct appid id;
 
 /* Load Software's boot card writes, only for the three names above
  * (cal.c has the other ones). */
@@ -128,6 +98,132 @@ static const char *ferr(FRESULT r, const char *fallback)
     }
 }
 
+static int lower(int c)
+{
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static int is_app(const char *n)
+{
+    return lower(n[0]) == 'a' && lower(n[1]) == 'p' && lower(n[2]) == 'p' && (!n[3] || n[3] == '.');
+}
+
+static void list_files(void)
+{
+    DIR d;
+    FILINFO fno;
+
+    nfiles = 0;
+    if (!storage_card() || f_opendir(&d, "1:") != FR_OK) {
+        return;
+    }
+    while (nfiles < MAX_FILES && f_readdir(&d, &fno) == FR_OK && fno.fname[0]) {
+        int i;
+
+        if ((fno.fattrib & AM_DIR) || !is_app(fno.fname) || strlen(fno.fname) >= NAME_LEN) {
+            continue;
+        }
+        for (i = nfiles; i > 0 && samples_name_natural(names[i - 1], fno.fname) > 0; i--) {
+            memcpy(names[i], names[i - 1], NAME_LEN);
+            sizes[i] = sizes[i - 1];
+            stamps[i] = stamps[i - 1];
+        }
+        memcpy(names[i], fno.fname, strlen(fno.fname) + 1);
+        sizes[i] = (uint32_t)fno.fsize;
+        stamps[i] = (uint32_t)fno.fdate << 16 | fno.ftime;
+        nfiles++;
+    }
+    f_closedir(&d);
+}
+
+static int seen_find(void)
+{
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (seen[i].used && seen[i].size == sizes[sel] && seen[i].stamp == stamps[sel] &&
+            !samples_name_natural(seen[i].name, names[sel])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void seen_add(void)
+{
+    int i = 0;
+
+    while (i < MAX_FILES && !(seen[i].used && !samples_name_natural(seen[i].name, names[sel]))) {
+        i++;
+    }
+    if (i == MAX_FILES) {
+        i = seen_next++ % MAX_FILES;
+    }
+    seen[i].used = 1;
+    memcpy(seen[i].name, names[sel], NAME_LEN);
+    seen[i].size = sizes[sel];
+    seen[i].stamp = stamps[sel];
+    seen[i].id = id;
+}
+
+static void find(void)
+{
+    FRESULT r;
+    int hit;
+
+    close_files();
+    update_error = 0;
+    appid_begin(&id, 0);
+    len = done = 0;
+    if (!nfiles) {
+        update_error = storage_card() ? "NO APP ON CARD" : "NO CARD";
+        state = UPD_NONE;
+        return;
+    }
+    memcpy(cur, names[sel], NAME_LEN);
+    memcpy(src, "1:/", 3);
+    memcpy(src + 3, cur, NAME_LEN);
+    hit = seen_find();
+    if (hit >= 0) {
+        id = seen[hit].id;
+        len = id.len;
+        want_crc = id.crc_all;
+        if (id.reject) {
+            update_error = id.reject;
+            state = UPD_BAD;
+        } else {
+            state = UPD_FOUND;
+        }
+        return;
+    }
+    state = UPD_SCANNING;
+    r = f_open(&fi, src, FA_READ);
+    if (r != FR_OK) {
+        fail(ferr(r, "CAN'T READ APP"));
+        return;
+    }
+    fi_open = 1;
+    len = (uint32_t)f_size(&fi);
+    if (len < MIN_BYTES || len > MAX_BYTES) {
+        appid_begin(&id, len);
+        memcpy(id.name, "UNKNOWN APP", 12);
+        id.kind = APP_UNKNOWN;
+        fail(len < MIN_BYTES ? "APP TOO SHORT" : "APP TOO BIG");
+        return;
+    }
+    appid_begin(&id, len);
+}
+
+static void refresh(void)
+{
+    list_files();
+    sel = 0;
+    for (int i = 0; i < nfiles; i++) {
+        if (!samples_name_natural(names[i], cur)) {
+            sel = i;
+        }
+    }
+    find();
+}
+
 void update_clear(void)
 {
     if (!update_busy() && state != UPD_DONE) {
@@ -137,79 +233,48 @@ void update_clear(void)
     }
 }
 
-void update_find(void)
+void update_open(void)
 {
-    FRESULT r;
-
-    close_files();
-    update_error = 0;
-    found[0] = 0;
-    if (!storage_card()) {
-        update_error = "NO CARD";
-        state = UPD_NONE;
-        return;
+    update_clear();
+    if (state == UPD_IDLE) {
+        memset(seen, 0, sizeof(seen));
+        cur[0] = 0;
+        refresh();
     }
-    r = f_open(&fi, SRC, FA_READ);
-    if (r == FR_NO_FILE || r == FR_NO_PATH) {
-        update_error = "NO APP ON CARD";
-        state = UPD_NONE;
-        return;
-    }
-    state = UPD_SCANNING;
-    if (r != FR_OK) {
-        fail(ferr(r, "CAN'T READ APP"));
-        return;
-    }
-    fi_open = 1;
-    len = (uint32_t)f_size(&fi);
-    if (len < MIN_BYTES || len > MAX_BYTES) {
-        fail(len < MIN_BYTES ? "APP TOO SHORT" : "APP TOO BIG");
-        return;
-    }
-    done = 0;
-    crc_all = crc_body = 0;
-    hdr[0] = hdr[1] = magic = last = 0;
-    memset(version, 0, sizeof(version));
 }
+
+void update_refresh(void)
+{
+    if (!update_busy() && state != UPD_DONE) {
+        refresh();
+    }
+}
+
+void update_select(int i)
+{
+    if (nfiles && state != UPD_COPYING && state != UPD_VERIFYING && state != UPD_DONE) {
+        i = i < 0 ? 0 : i >= nfiles ? nfiles - 1 : i;
+        if (i != sel || state == UPD_FAILED) {
+            sel = i;
+            find();
+        }
+    }
+}
+
+int update_files(void) { return nfiles; }
+int update_selected(void) { return sel; }
+const char *update_file(int i) { return names[i]; }
 
 static void identify(void)
 {
-    uint32_t payload = len - 8;
-
-    if (hdr[1] != LOAD_ADDRESS || (hdr[0] != len && hdr[0] != payload)) {
-        fail("BAD HEADER");
+    appid_end(&id);
+    want_crc = id.crc_all;
+    seen_add();
+    if (id.reject) {
+        fail(id.reject);
         return;
     }
-    if (payload > IMAGE_CHECK_BYTES && magic == IMAGE_CHECK_MAGIC) {
-        if (crc_body != last) {
-            fail("DAMAGED A8M APP");
-            return;
-        }
-        kind = APP_OURS;
-        version[sizeof(version) - 1] = 0;
-        if (!memcmp(version, "A8M ", 4) && version[4]) {
-            for (int i = 0; version[i]; i++) {
-                if (version[i] < ' ' || version[i] > '~') {
-                    version[i] = 0;
-                    break;
-                }
-            }
-            memcpy(found, version, sizeof(found));
-        } else {
-            memcpy(found, "A8M (OLDER BUILD)", 18);
-        }
-    } else {
-        kind = APP_UNKNOWN;
-        memcpy(found, "UNKNOWN APP", 12);
-        for (unsigned i = 0; i < sizeof(stock_builds) / sizeof(stock_builds[0]); i++) {
-            if (stock_builds[i].len == len && stock_builds[i].crc == crc_all) {
-                kind = APP_STOCK;
-                memcpy(found, stock_builds[i].name, strlen(stock_builds[i].name) + 1);
-            }
-        }
-    }
     close_files();
-    want_crc = crc_all;
     state = UPD_FOUND;
 }
 
@@ -217,25 +282,12 @@ static void scan_step(void)
 {
     UINT got = 0;
     FRESULT r = f_read(&fi, buf, CHUNK, &got);
-    uint32_t off = done, check_at = len - IMAGE_CHECK_BYTES;
 
     if (r != FR_OK || (got < CHUNK && done + got != len)) {
         fail(ferr(r, "CAN'T READ APP"));
         return;
     }
-    crc_all = crc_update(crc_all, buf, got);
-    {
-        uint32_t a = off < 8 ? 8 : off, b = off + got < len - 4 ? off + got : len - 4;
-        if (b > a) {
-            crc_body = crc_update(crc_body, buf + (a - off), b - a);
-        }
-    }
-    capture(hdr, 0, 8, off, buf, got);
-    capture(version, VERSION_AT, sizeof(version), off, buf, got);
-    if (len > IMAGE_CHECK_BYTES + 8) {
-        capture(&magic, check_at, 4, off, buf, got);
-    }
-    capture(&last, len - 4, 4, off, buf, got);
+    appid_feed(&id, buf, got);
     done += got;
     if (done >= len) {
         identify();
@@ -258,7 +310,7 @@ int update_install(void)
         update_error = "NO BOOT CARD";
         return 0;
     }
-    if ((r = f_open(&fi, SRC, FA_READ)) != FR_OK) {
+    if ((r = f_open(&fi, src, FA_READ)) != FR_OK) {
         update_error = ferr(r, "CAN'T READ APP");
         return 0;
     }
@@ -273,7 +325,7 @@ int update_install(void)
     }
     fo_open = 1;
     done = 0;
-    crc_all = 0;
+    copy_crc = 0;
     return 1;
 }
 
@@ -292,7 +344,8 @@ static void verify_begin(void)
         return;
     }
     state = UPD_VERIFYING;
-    /* Remounted so the read-back comes from the card, not FatFs's buffers. */
+    /* The boot card is remounted so the read-back comes from the card, not
+     * FatFs's buffers. */
     if (!som_mount() || (r = f_open(&fi, DST_NEW, FA_READ)) != FR_OK) {
         fail("VERIFY FAILED");
         return;
@@ -303,7 +356,7 @@ static void verify_begin(void)
         return;
     }
     done = 0;
-    crc_all = 0;
+    copy_crc = 0;
 }
 
 static void copy_step(void)
@@ -315,17 +368,17 @@ static void copy_step(void)
         fail(ferr(r, "CAN'T READ APP"));
         return;
     }
-    crc_all = crc_update(crc_all, buf, got);
+    copy_crc = appid_crc32(copy_crc, buf, got);
     som_writes(1);
     r = f_write(&fo, buf, got, &put);
     som_writes(0);
     if (r != FR_OK || put != got) {
-        fail(r == FR_OK ? "BOOT CARD FULL" : ferr(r, "WRITE FAILED"));
+        fail(r == FR_OK ? ("BOOT CARD FULL") : ferr(r, "WRITE FAILED"));
         return;
     }
     done += got;
     if (done >= len) {
-        if (crc_all != want_crc) {
+        if (copy_crc != want_crc) {
             fail("APP CHANGED ON CARD");
             return;
         }
@@ -381,10 +434,10 @@ static void verify_step(void)
         fail("VERIFY FAILED");
         return;
     }
-    crc_all = crc_update(crc_all, buf, got);
+    copy_crc = appid_crc32(copy_crc, buf, got);
     done += got;
     if (done >= len) {
-        if (crc_all != want_crc) {
+        if (copy_crc != want_crc) {
             fail("VERIFY FAILED");
             return;
         }
@@ -414,9 +467,9 @@ void update_cancel(void)
 }
 
 int update_state(void) { return state; }
-int update_kind(void) { return kind; }
+int update_kind(void) { return id.kind; }
 uint32_t update_size(void) { return len; }
-const char *update_found(void) { return found; }
+const char *update_found(void) { return id.name; }
 
 int update_busy(void)
 {

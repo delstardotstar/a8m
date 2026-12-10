@@ -50,6 +50,7 @@ struct sample {
     uint32_t pool_off;      /* where its planes start in the pool */
     uint32_t loaded;        /* frames converted so far */
     uint32_t crc;           /* CRC-32 (zlib) of the data chunk's bytes as read */
+    uint32_t frame_points;  /* a `clm ` chunk's frame size (wavetable files), else 0 */
     const char *err;
 };
 
@@ -87,6 +88,8 @@ void samples_sort(void);
 int samples_sorted(int k);
 int samples_sorted_count(void);
 int samples_name_cmp(const char *a, const char *b);
+/* The same fold, digit runs compared by value: OSC-2 before OSC-10. */
+int samples_name_natural(const char *a, const char *b);
 /* The entry named so (added as SMP_MISSING if the folder has no such
  * file); -1 if the table is full or the name too long. */
 int samples_ref(const char *name);
@@ -128,6 +131,34 @@ int samples_preview_at(const char *dir, const char *name, const void *d, uint32_
 void samples_preview_release(int i);
 /* The live preview that was allocated last, -1 if none. */
 int samples_preview_next(void);
+
+/* Points of a file read as it is for the wave machines (wavelist.c), without
+ * loading it: one reader at a time, on a header-read entry (any state but
+ * MISSING and BAD). Points are folded to mono, (L + R) / 2, as floats in
+ * +-1. begin opens the file at point 0; next reads up to n points on from
+ * the position and returns how many it got (fewer at the end or on a card
+ * error: then 0); seek moves to a point (1 if it is in the file). */
+int samples_points_begin(int i);
+uint32_t samples_points_next(float *out, uint32_t n);
+int samples_points_seek(uint32_t point);
+void samples_points_end(void);
+/* Since begin: a card error (open, seek or read failed, or the file ended short of its header). */
+int samples_points_fault(void);
+/* The entry's header could not be read because the file would not open (the card), not because of its content. */
+int samples_open_failed(int i);
+/* A header-read or unusable folder entry is read again at its next probe. */
+void samples_reprobe(int i);
+
+/* Pool memory for converted waves: bytes (rounded up to 64) from the end of
+ * what is allocated, held until the pool is emptied (a folder loads, or
+ * samples_repack), when wavelist_pool_reset runs. 0 if there is no room or a
+ * take is open. */
+uint8_t *samples_aux(uint32_t bytes);
+/* Gives back the most recent samples_aux block (no-op if it is not the last allocation). */
+void samples_aux_release(uint8_t *p, uint32_t bytes);
+/* Like samples_ref, but when a file of that name exists, a MISSING entry of its own that
+ * lookups by name never find (a name whose copy failed must not bind to another file). */
+int samples_ref_missing(const char *name);
 
 /* The data-chunk bytes of n frames from `frame` as the file had them (integer
  * formats only; 0 for others). */

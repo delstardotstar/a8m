@@ -28,7 +28,9 @@ Local changes:
   hook); the cutoff CV reads ta_cv_counts instead of stock's calibrated CV
   block; no bank yet skips the EQ.
 - eq_model.c: master channel, playing zone's record, CV counts and the
-  millisecond clock through the hooks above; eq_automate (MIDI) and the
+  millisecond clock through the hooks above; a channel under HOLD ALL reads
+  its snapshot row of ta_cv_counts (eq_cv_counts, the filter's cutoff
+  offsets; mix_fx.c routed() for sends; ta_hold_on, ta_hold_gen); eq_automate (MIDI) and the
   extras reset dropped; eq_fixed_data defined here (upstream: linker).
   A Stereo/Right lane takes its master's settings through ta_eq_right
   (ours: the right side's EQ gain offsets).

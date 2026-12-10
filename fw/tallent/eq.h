@@ -5,6 +5,7 @@
 #ifndef PATCH_EQ_H
 #define PATCH_EQ_H
 #include "patch.h"
+#include <stddef.h>
 #include "preset.h"
 #define EQ_SECTION_COUNT 5u
 /* Gain in 0.1 dB. A bell reaches +/-18 dB, the inter-section headroom; a
@@ -73,7 +74,18 @@ static inline u32 filter_right_cutoff(const struct filter_value *value)
 /* What Extra sets for a type, or null when the type has none. */
 const char *filter_extra_name(u32 type);
 struct eq_group { s32 mask[4], coefficient[5][5][4]; };
-struct eq_bank { struct eq_group group[2]; };
+/* A lane's EQ as a MIX ONE zone plays it. zm[lane] is 0, or the lane's master
+ * + 1 when the master has zone overrides: the audio path then takes the lane's
+ * set from zone[lane][the playing zone] at the note's first frame, the group's
+ * own lane being the foreground's view. zlanes: lanes where some zone's EQ is
+ * on. The zone sets are copied for zm lanes only. */
+struct eq_zone_set { s32 mask, coefficient[5][5]; };
+struct eq_bank {
+    struct eq_group group[2];
+    u8 zm[8], zlanes, zany;
+    struct eq_zone_set zone[8][ZONES];
+};
+#define EQ_BANK_FIXED offsetof(struct eq_bank, zone)
 struct eq_history_group { s32 mask[4]; struct { s32 coefficient[5][4], history[5][4]; } section[5]; };
 extern struct eq_history_group eq_fixed_data[2];
 struct eq_mailbox_state { struct eq_bank *active, *pending; u32 remaining; };
@@ -133,7 +145,12 @@ u32 filter_modulated(const struct filter_value *value);
 void eq_default(struct eq_value *value);
 
 /* The filter's published bank and the renderer's state (eq_model.c). */
-struct filter_bank { s32 vector[2][FILTER_VECTORS][4]; } __attribute__((aligned(16)));
+struct filter_bank {
+    s32 vector[2][FILTER_VECTORS][4];
+    u8 zm[8], zlanes, zany;
+    s32 zone[8][ZONES][FILTER_VECTORS];
+} __attribute__((aligned(16)));
+#define FILTER_BANK_FIXED offsetof(struct filter_bank, zone)
 struct filter_mailbox_state { struct filter_bank *active, *pending; };
 extern struct filter_mailbox_state filter_mailbox;
 extern s32 filter_state[2][6][4];
@@ -145,7 +162,23 @@ extern s32 filter_state[2][6][4];
 u32 ta_master(u32 channel);
 const struct eq_value *ta_eq_base(u32 master);
 const struct filter_value *ta_filter_base(u32 master);
-extern int16_t ta_cv_counts[EQ_CV_INPUTS];
+/* MIX ONE zone overrides: whether master's EQ (filter) differs by zone, the
+ * record zone z plays, the zone master last played, and the frame of the
+ * block its note started (0 if not this block). */
+u32 ta_zone_eq(u32 master);
+u32 ta_zone_filter(u32 master);
+const struct eq_value *ta_eq_zone(u32 master, u32 zone);
+const struct filter_value *ta_filter_zone(u32 master, u32 zone);
+u32 ta_zone(u32 master);
+u32 ta_zone_frame(u32 master);
+extern int16_t ta_cv_counts[EQ_CV_INPUTS * 9];
+/* Ours: ta_cv_counts' first row is the live inputs; row 1 + c follows it,
+ * the inputs as they were at channel c's latest HOLD ALL trigger. Channel c
+ * reads that row (EQ, filter, grain and send routes) while bit c of
+ * ta_hold_on is set; ta_hold_gen counts its changes. */
+#define TA_HOLD_ROW(channel) (EQ_CV_INPUTS * (1u + (channel)))
+extern volatile u8 ta_hold_on;
+extern volatile u32 ta_hold_gen;
 u32 ta_ticks(void);
 /* Ours: a Stereo/Right channel's offsets on its master's EQ (gains). */
 void ta_eq_right(u32 channel, struct eq_value *eq);

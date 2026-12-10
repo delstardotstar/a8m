@@ -8,12 +8,13 @@
 #include "mdkit_pi_cc.h"
 #include "mdkit_pi_modes.h"
 #include "mdkit_tables.h"
+#include "mdkit_laws.h"
 #include <stdint.h>
 
 /* ---- Default controls --------------------------------------------------- */
 /* Active controls are in descriptor order; unused clock slots stay at 64. */
 static const unsigned char mdkit_pi_cc_defaults[MDKIT_MAX_CONTROLS] = {
-    64, 70, 90, 32, 127, 127, 64, 127
+    64, 70, 96, 32, 127, 127, 64, 127
 };
 
 
@@ -108,17 +109,6 @@ static __attribute__((unused)) double mdkit_sin_turn(unsigned i, double period)
   for(unsigned k=1;k<=12;++k){term*=-x*x/((2.0*k)*(2.0*k+1.0));sum+=term;}
   return sum;
 }
-static __attribute__((unused)) double mdkit_filter_curve(const double c[15], double row)
-{
-  double x=(row-63.5)/63.5,b1=0.0,b2=0.0;
-  for(unsigned k=14;k>0;--k){double b=2.0*x*b1-b2+c[k];b2=b1;b1=b;}
-  return x*b1-b2+c[0];
-}
-static __attribute__((unused)) uint32_t mdkit_word(double v)
-{
-  if(v>8388607.0)v=8388607.0; if(v<-8388608.0)v=-8388608.0;
-  return (uint32_t)(int32_t)(v+(v<0.0?-0.5:0.5)) & 0xffffffu;
-}
 
 
 /* Inverse-time radius; the envelope is the 128th power of that radius. */
@@ -147,24 +137,6 @@ static const uint32_t cc_boot_pts[40] = {
   -162653,-158867,-154801,-150485,
 };
 
-static const double cc_A_coef[4][15] = {
-    {-4916160.6753321178, 2394598.511154416, 220825.25023971143, -56021.636600646387, -19858.95305666421, -2043.4769451174225, 239.89229204265774, 109.76644140061843, 13.676402598696049, -0.72359435699830854, -0.55754831760769508, -0.1013214734557544, -0.036193063468600732, 0.081688821675593382, 0.011459581132924392},
-    {1703035.3363232373, -2177600.8628359484, -462931.24857188168, -47189.936424824897, 2363.0941450805599, 1749.6735489314458, 281.66923654401893, 4.7026887508156499, -7.6355070583837907, -1.717191470453785, -0.12800600232974135, 0.077238194211821445, 0.022528321085800742, 0.072900517942144194, 0.011212444373830859},
-    {3143400.1183507731, -835975.05933771876, -140549.07391283254, -4200.3176471150973, 3132.936984135104, 687.08196197879079, 37.229711612002205, -12.987040862452092, -3.6505939369148912, -0.24596866558636463, -0.023679625945375687, 7.201349985132044e-05, -0.0077348270932106212, -0.0012005648538482552, -0.0028455999699675953},
-    {-6262923.579821202, 1702949.9831517311, 292245.69822967506, 10778.676837820956, -6026.6638413380479, -1397.1165764283999, -87.230525282383084, 24.235129231125317, 7.2609377453461281, 0.74099236662905466, -0.069824883292837078, -0.071783832739049119, 0.017749614326091387, -0.019865895850534075, -0.043904972757157108},
-};
-
-static const double cc_B_coef[4][15] = {
-    {-2485571.7176408991, 137212.93781955843, -583453.07397491962, -213249.6271213117, -61701.822101968166, -16276.042223549641, -3966.2334097090188, -894.59720567475176, -185.12282016265735, -34.198701543061851, -5.1012084542043699, -0.45611258237047342, 0.091620048990202457, 0.094143231898590848, 0.016528336567190376},
-    {-3603907.6011297214, -3921304.5363406632, -710634.36284218763, -125115.51131602969, -19927.412835108742, -2152.9631925015001, 140.26281700521662, 185.82032171614935, 77.180656558559747, 24.822314809424856, 6.9996357167132341, 1.8240758416286611, 0.38453556550342877, 0.10223865941171204, -0.014651859760951607},
-    {1479637.2156396001, 785795.08791199839, 231966.88313865903, 57113.061655765116, 13180.231109071667, 2838.8536597784191, 555.14837721813001, 93.482862318483953, 11.406294752387987, -0.097348898807958287, -0.67205438816476759, -0.33794227092238338, -0.097407494368834779, -0.097083067003444753, -0.014415242350789382},
-    {1887419.0226333812, 2281107.8460207111, 538427.22876195551, 117514.19986346322, 24417.922933521044, 4613.3228389207934, 732.63580995292114, 74.436853666697942, -7.4212469077496666, -7.6332556742163202, -3.0546804544911992, -1.0235545578717655, -0.33641961938197712, -0.14065883317648445, -0.057287938461823604},
-};
-
-static const uint32_t cc_hh_row[4] = {
-  0xdbb5c5u,0xf10ab7u,0x210ef4u,0xbeee14u,
-};
-
 static uint32_t cc_boot_x(unsigned a)
 { if(a==0u)return 0xfffcdbu; if(a==1u)return 0x000323u; return 0u; }
 static uint32_t cc_boot_y(unsigned a)
@@ -181,10 +153,9 @@ static uint32_t cc_rom_calc(uint32_t address)
   uint32_t a=address&0xffffffu;
   if (a>=0x142949u && a<0x142b49u) return cc_damp(a-0x142949u);
   if (a>=0x142b49u && a<0x142d49u) return cc_env(a-0x142b49u);
-  if (a >= 0x148000u && a < 0x150000u) { unsigned i=(a-0x148000u)&0x7fffu; return mdkit_word(8388605.0*mdkit_sin_turn(i,32767.0)); }
-  if (a >= 0x145224u && a < 0x145424u) { unsigned r=(a-0x145224u)/4u,c=(a-0x145224u)%4u; return mdkit_word(mdkit_filter_curve(cc_A_coef[c],(double)r)); }
-  if (a >= 0x145424u && a < 0x145624u) { unsigned r=(a-0x145424u)/4u,c=(a-0x145424u)%4u; return mdkit_word(mdkit_filter_curve(cc_B_coef[c],(double)r)); }
-  if (a >= 0x145420u && a < 0x145424u) return cc_hh_row[a-0x145420u];
+  if (a >= 0x148000u && a < 0x150000u) return mdkit_sine[(a-0x148000u)&0x7fffu];
+  if (a >= 0x145224u && a < 0x145424u) return mdkit_law_metal_a[a-0x145224u];
+  if (a >= 0x145424u && a < 0x145624u) return mdkit_law_metal_b[a-0x145424u];
   return 0u;
 }
 /* local: the ROM words are pure in the address and the same in PI-RC/CC/HH;
@@ -469,7 +440,7 @@ static inline void metal_window(mdkit_pi_cc*s,uint32_t step,uint32_t gain,int ri
  uint64_t remaining=mdkit_sub(limit,budget);
  if(mdkit_s56(remaining)>((int64_t)32<<24))remaining=mdkit_from24(32);
  if(mdkit_s56(remaining)<0)remaining=mdkit_sub(0,remaining);
- unsigned pairs=mdkit_mid(mdkit_asr(remaining,1))&0xffff;if(!pairs)pairs=65536;
+ unsigned pairs=mdkit_mid(mdkit_asr(remaining,1))&0xffff;
  unsigned base=ride?32:0;uint32_t cursor=s->storage.voice.excitation_cursor,stride=s->storage.voice.window_step;
  uint32_t sample=metal_read(s,!ride,cursor);cursor=metal_advance(cursor,mdkit_s24(stride),0x7fff);
  uint64_t next=mdkit_mac(mdkit_from24(metal_read(s,ride,base)),sample,gain);
@@ -1104,11 +1075,12 @@ static uint32_t mdkit_pi_cc_word8(unsigned raw){
  return (mdkit_pi_cc_word8_value[low]+mdkit_pi_cc_word8_delta[low]*(raw-mdkit_pi_cc_word8_start[low]))&0xffffff;
 }
 static void mdkit_pi_cc_packet(const float k[8],uint32_t out[9]){
- out[0]=mdkit_pi_cc_word0((unsigned)(128.0f*k[0]));
+ const unsigned ptch=((unsigned)(128.0f*k[0])+64u)&~127u;   /* nearest knob: the fit has no in-between law */
+ out[0]=mdkit_pi_cc_word0(ptch);
  out[1]=mdkit_pi_cc_word1((unsigned)(128.0f*k[1]));
  out[2]=mdkit_pi_cc_word2((unsigned)(128.0f*k[2]));
  out[3]=mdkit_pi_cc_word3((unsigned)(128.0f*k[3]));
- out[4]=mdkit_pi_cc_word4((unsigned)(128.0f*k[0]));
+ out[4]=mdkit_pi_cc_word4(ptch);
  out[5]=mdkit_pi_cc_word5((unsigned)(128.0f*k[4]));
  out[6]=mdkit_pi_cc_word6((unsigned)(128.0f*k[5]));
  out[7]=mdkit_pi_cc_word7((unsigned)(128.0f*k[6]));
@@ -1143,11 +1115,41 @@ static void block(mdkit_pi_cc*s){
 static void render(void*state,float*out,unsigned frames){mdkit_pi_cc*s=state;
  while(frames){if(s->pos==32){unsigned event=mdkit_events_boundary(&s->clock,&s->events,0);
   if(event&MDKIT_PI_PUBLISH)controls(s);if(event&MDKIT_PI_FIRST)metal_activate(s);if(event&MDKIT_PI_TRIGGER)activate_note(s);
-  block(s);for(unsigned i=0;i<32;++i)s->block[i]=s->fraction[0x100+i];s->pos=0;}
+  if(s->events.triggered){block(s);for(unsigned i=0;i<32;++i)s->block[i]=s->fraction[0x100+i];}s->pos=0;}
   unsigned n=32-s->pos;if(n>frames)n=frames;
   mdkit_pi_out(out, s->block + s->pos, n, s->events.triggered);   /* local: NEON (LOCAL_CHANGES) */
   s->pos+=n;frames-=n;out+=n;}
 }
 static const char*const names[]={"PTCH","DEC","HARD","RING","AG","AU","BR","GRAB"};
-const mdkit_voice mdkit_voice_pi_cc={"PI-CC",71,8,names,sizeof(mdkit_pi_cc),init,target,trigger,render, mdkit_pi_cc_defaults
+static void pi_latch(void *state)
+{
+  mdkit_pi_cc *s = state;
+  mdkit_control_clock *c = &s->clock;
+  for (unsigned i = 0; i < 8; ++i) {
+    if (s->events.targets & (1u << i))
+      c->target[i] = (float)s->events.queued[i];
+    c->raw[i] = c->current[i] = c->pending[i] = c->target[i];
+    s->events.last_raw[i] = (unsigned)c->target[i] * 128u;
+  }
+  s->events.targets = 0;
+  c->pending_valid = 0;
+  controls(s);
+}
+static void pi_set(void *state, unsigned i, unsigned v)
+{
+  target(state, i, v);
+  if (!((mdkit_pi_cc *)state)->clock.block)
+    pi_latch(state);
+}
+static void pi_idle(void *state, unsigned blocks)
+{
+  mdkit_pi_cc *s = state;
+  unsigned published = 0;
+  while (blocks--)
+    published |= mdkit_events_boundary(&s->clock, &s->events, 0) & MDKIT_PI_PUBLISH;
+  if (published)
+    controls(s);
+}
+const mdkit_voice mdkit_voice_pi_cc = {
+    "PI-CC", 71, 8, names, sizeof(mdkit_pi_cc), init, pi_set, trigger, render, mdkit_pi_cc_defaults, pi_idle, pi_latch
 };

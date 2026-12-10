@@ -32,13 +32,13 @@ static const i32 ratios[24] = {
     83886080, 100663296, 117440512, 134217728, 167772160, 201326592, 234881024, 268435456,
     335544320, 402653184, 469762048, 536870912, 671088640, 805306368, 939524096, 1073741824,
 };
-// A stepped control's step, as the SDK quantizes an enum (Q31 to Q15, then n steps).
-inline u32 step(i32 parameter, u32 steps) {
-    const u32 q15 = static_cast<u32>(md::positive(parameter)) >> 16;
-    const u32 s = (q15 * steps) >> 15;
-    return s < steps ? s : steps - 1;
+// A control's 0..127 value back from its Q31 word (v x 16909320, 127 as 2^31 - 1).
+inline u32 value(i32 parameter) {
+    return static_cast<u32>((static_cast<unsigned long long>(md::positive(parameter)) * 127u + (1u << 30)) >> 31);
 }
-inline i32 ratio(i32 parameter) { return ratios[step(parameter, 24)]; }
+// The listed ratio's step: floor((v + 1/2) x 24 / 128), as the Monomachine's.
+inline u32 ratio_step(u32 v) { return (2u * v + 1u) * 3u >> 5; }
+inline i32 ratio(i32 parameter) { return ratios[ratio_step(value(parameter))]; }
 // DYN: 1FRQ = v / 64 (Q28), 127 as 128; 2FRQ its square.
 inline i32 dyn_ratio1(i32 parameter) {
     const i32 p = md::positive(parameter);
@@ -175,15 +175,9 @@ struct Op {
     i32 envelope;     // its decay, Q31 of the start
     i32 history[1];   // its last output, for feedback
 };
-// The phases a note starts from, fitted on FM+STAT at ratio 1 (where the
-// sidebands fold onto each other and the phases set the harmonics): each
-// modulator 3.4 radians in, the carrier 4.6 radians plus 0.967 x the indices
-// it starts with (the deviation it would have gathered from there).
-const u32 start_phase = 2324121937u;
-inline void start(Op& op) { op.phase = start_phase; op.envelope = md::one; op.history[0] = 0; }
-inline u32 carrier_start(i32 indices) {   // the starting indices' sum, Q24 radians
-    return 3144400268u + static_cast<u32>(indices) * 39u + static_cast<u32>(multiply(indices, 839614007));
-}
+// Machine change: every phase at the sine's start, all memories cleared. A
+// note only restarts the envelopes; the phases run on, as the Monomachine's.
+inline void start(Op& op) { op.phase = 0; op.swing = 0; op.envelope = md::one; op.history[0] = 0; }
 
 // Where a modulator's index goes this block from its depth or ENV control:
 // up to the middle, the depth curve; above, the decay from `peak`.
@@ -196,13 +190,27 @@ inline i32 target(Op& op, i32 control, i32 peak, bool fresh) {
 // The carrier's level: a quarter of full scale, as the other Monomachine engines.
 inline i32 level(i32 carrier) { return opxy::q31::half(opxy::q31::half(carrier)); }
 
-// The carrier's swings move in a straight line through each block.
+// The carrier's swings move in a straight line through each block. A note
+// landing at frame `bend` turns the line there, from where it has got to
+// toward the note's own target, and may change the modulator's increment:
+// the frames before it come out as they did without the note.
 struct Ramp {
     i32 now, step;
-    void plan(i32& last, i32 next, bool fresh) {
-        if (fresh) last = next;
+    unsigned bend;
+    i32 now2, step2;
+    u32 increment2;
+    void plan(i32& last, i32 next) {
         now = last;
         step = (opxy::q31::half(next) - opxy::q31::half(last)) / 32;   // halves: no overflow; a constant divisor
+        last = next;
+        bend = opxy::block_frames;
+    }
+    void plan(i32& last, i32 before, i32 next, unsigned at, u32 increment) {
+        plan(last, before);
+        bend = at;
+        now2 = now + step * static_cast<i32>(at);
+        step2 = (opxy::q31::half(next) - opxy::q31::half(now2)) / static_cast<i32>(opxy::block_frames - at) * 2;
+        increment2 = increment;
         last = next;
     }
 };
@@ -216,17 +224,15 @@ const i32 limit = 0x24000000;   // 6.2 kHz
 // modulators' swings summed in order, then the carrier.
 // A modulator's swings for the block, its sine at the ramp's level: into `swings`
 // (md::add(0, x) is x), then added on.
-__attribute__((noinline)) inline void first_swing(i32* swings, Op& m, const Ramp& s) {
+__attribute__((noinline)) inline void first_part(i32* swings, Op& m, i32 now, i32 step, unsigned from, unsigned to) {
     u32 phase = m.phase;
     const u32 increment = m.increment;
-    i32 now = s.now;
-    const i32 step = s.step;
-    if (!(now | step)) {   // no swing at all, as a spent decay comes to: 64 steps at once
-        for (unsigned i = 0; i != opxy::block_frames; ++i) swings[i] = 0;
-        m.phase = phase + (increment << 6);
+    if (!(now | step)) {   // no swing at all, as a spent decay comes to: all its steps at once
+        for (unsigned i = from; i != to; ++i) swings[i] = 0;
+        m.phase = phase + increment * (to - from);
         return;
     }
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
+    for (unsigned i = from; i != to; ++i) {
         swings[i] = multiply(md::sine(phase), now);
         phase += increment;
         now += step;
@@ -240,13 +246,11 @@ inline i32 added(i32 a, i32 b) {
         return static_cast<u32>(a) + static_cast<u32>(b) == 0x80000000u ? sum : -md::one;
     return sum;
 }
-__attribute__((noinline)) inline void add_swing(i32* swings, Op& m, const Ramp& s) {
+__attribute__((noinline)) inline void add_part(i32* swings, Op& m, i32 now, i32 step, unsigned from, unsigned to) {
     u32 phase = m.phase;
     const u32 increment = m.increment;
-    i32 now = s.now;
-    const i32 step = s.step;
-    if (!(now | step)) { m.phase = phase + (increment << 6); return; }
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
+    if (!(now | step)) { m.phase = phase + increment * (to - from); return; }
+    for (unsigned i = from; i != to; ++i) {
         swings[i] = added(swings[i], multiply(md::sine(phase), now));
         phase += increment;
         now += step;
@@ -275,12 +279,12 @@ __attribute__((noinline)) inline void carry(opxy::Output out, const i32* swings,
 }
 // With feedback (Q28 cycles): the modulator's sine of its phase plus feedback x
 // its own output, solved by two steps from the last sample's, into `swings`.
-__attribute__((noinline)) inline void feedback_swing(i32* swings, Op& m, const Ramp& s, i32 fb) {
+__attribute__((noinline)) inline void feedback_part(i32* swings, Op& m, i32 now, i32 step, i32 fb, unsigned from,
+                                                    unsigned to) {
     u32 phase = m.phase;
     const u32 increment = m.increment;
-    i32 now = s.now, y = m.history[0];
-    const i32 step = s.step;
-    for (unsigned i = 0; i != opxy::block_frames; ++i) {
+    i32 y = m.history[0];
+    for (unsigned i = from; i != to; ++i) {
         const i32 first = md::sine(phase + (static_cast<u32>(multiply(y, fb)) << 4));
         y = md::sine(phase + (static_cast<u32>(multiply(first, fb)) << 4));
         swings[i] = multiply(y, now);
@@ -290,10 +294,29 @@ __attribute__((noinline)) inline void feedback_swing(i32* swings, Op& m, const R
     m.phase = phase;
     m.history[0] = y;
 }
+// The passes over the block, or its two parts when a note turns the ramp.
+inline void first_swing(i32* swings, Op& m, const Ramp& s) {
+    first_part(swings, m, s.now, s.step, 0, s.bend);
+    if (s.bend == opxy::block_frames) return;
+    m.increment = s.increment2;
+    first_part(swings, m, s.now2, s.step2, s.bend, opxy::block_frames);
+}
+inline void add_swing(i32* swings, Op& m, const Ramp& s) {
+    add_part(swings, m, s.now, s.step, 0, s.bend);
+    if (s.bend == opxy::block_frames) return;
+    m.increment = s.increment2;
+    add_part(swings, m, s.now2, s.step2, s.bend, opxy::block_frames);
+}
 // A modulator that may have feedback: without any there is no loop to solve, and
 // its history is only its last sine.
 inline void own_swing(i32* swings, Op& m, const Ramp& s, i32 fb) {
-    if (fb) { feedback_swing(swings, m, s, fb); return; }
+    if (fb) {
+        feedback_part(swings, m, s.now, s.step, fb, 0, s.bend);
+        if (s.bend == opxy::block_frames) return;
+        m.increment = s.increment2;
+        feedback_part(swings, m, s.now2, s.step2, fb, s.bend, opxy::block_frames);
+        return;
+    }
     first_swing(swings, m, s);
     m.history[0] = md::sine(m.phase - m.increment);
 }
@@ -331,20 +354,19 @@ inline void reset(State& v, Common& shared, u32) {
     v.carrier = 0;
     fmp::start(v.m1);
     fmp::start(v.m2);
-    v.m1.swing = v.m2.swing = 0;
     v.stale = 1;
     trigger(v, shared);
 }
 
-// 1FIN moves M1 by (v - 64) / 256 of the carrier's frequency (Q28).
-inline i32 fine(i32 parameter) { return multiply(md::positive(parameter), 133169152) - 67108864; }
+// 1FIN scales M1's ratio by 1 + (v - 64) / 256 (Q28; the ratios are whole multiples of 2^22).
+inline i32 fine(i32 ratio, i32 parameter) { return (ratio >> 8) * static_cast<i32>(192u + fmp::value(parameter)); }
 
-inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitch pitch) {
+inline void render(State& v, Common& shared, opxy::Output out, const i32* p, opxy::Pitch pitch) {
     const bool fresh = v.fresh != 0;
+    const unsigned at = fresh ? shared.trigger_at : 0;
+    const i32 envelope = v.m1.envelope;   // before the note
     if (fresh) {
-        v.carrier = 0;
-        fmp::start(v.m1);
-        fmp::start(v.m2);
+        v.m1.envelope = md::one;
         v.fresh = 0;
     }
     // Only when a control or the key has moved.
@@ -356,8 +378,7 @@ inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitc
         v.seen_pitch = pitch[0];
         for (unsigned c = 0; c < 8; ++c) v.seen[c] = p[c];
         b.carrier = md::transpose(pitch[0], fmp::tune(p[TUNE]));
-        const i32 r1 = fmp::ratio(p[FRQ1]) + fine(p[FIN1]);
-        v.m1.increment = md::scale(b.carrier, r1 > 0 ? r1 : 0);
+        v.m1.increment = md::scale(b.carrier, fine(fmp::ratio(p[FRQ1]), p[FIN1]));
         v.m2.increment = md::scale(b.carrier, fmp::ratio(p[FRQ2]));
         b.gain1 = fmp::tone_filter(p[TONE], v.m1.increment);
         b.decay1 = fmp::decays(p[ENV1]) ? fmp::decay_per_block(fmp::env_times, p[ENV1]) : 0;
@@ -367,16 +388,20 @@ inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitc
         b.fb = fmp::feedback(p[FB1]);
     }
     // fmp::target(m1, 1ENV, a quarter turn, fresh), from the kept values.
-    i32 reach = b.reach1;
+    i32 reach = b.reach1, before = b.reach1;
     if (fmp::decays(p[ENV1])) {
         if (!fresh) v.m1.envelope = multiply(v.m1.envelope, b.decay1);
         reach = multiply(fmp::quarter_turn, v.m1.envelope);
+        before = multiply(fmp::quarter_turn, multiply(envelope, b.decay1));
     }
     const i32 i1 = multiply(reach, b.gain1);
-    if (fresh) v.carrier = fmp::carrier_start(i1 + b.index2);
     fmp::Ramp s1, s2;
-    s1.plan(v.m1.swing, fmp::swing(i1, v.m1.increment), fresh);
-    s2.plan(v.m2.swing, b.swing2, fresh);
+    if (at)
+        s1.plan(v.m1.swing, fmp::swing(multiply(before, b.gain1), v.m1.increment), fmp::swing(i1, v.m1.increment), at,
+                v.m1.increment);
+    else
+        s1.plan(v.m1.swing, fmp::swing(i1, v.m1.increment));
+    s2.plan(v.m2.swing, b.swing2);
     i32 swings[opxy::block_frames];
     fmp::own_swing(swings, v.m1, s1, b.fb);
     fmp::add_swing(swings, v.m2, s2);
@@ -409,21 +434,17 @@ enum { FRQ1, ENV1, FRQ2, ENV2, FRQ3, ENV3, TONE, TUNE };
 inline void trigger(State& v, Common&) { v.fresh = 1; }
 inline void reset(State& v, Common& shared, u32) {
     v.carrier = 0;
-    for (unsigned k = 0; k < 3; ++k) { fmp::start(v.m[k]); v.m[k].swing = 0; }
+    for (unsigned k = 0; k < 3; ++k) fmp::start(v.m[k]);
     v.cached = 0;
     trigger(v, shared);
 }
 
-inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitch pitch) {
+inline void render(State& v, Common& shared, opxy::Output out, const i32* p, opxy::Pitch pitch) {
     const bool fresh = v.fresh != 0;
-    if (fresh) {
-        v.carrier = 0;
-        for (unsigned k = 0; k < 3; ++k) fmp::start(v.m[k]);
-        v.fresh = 0;
-    }
+    const unsigned at = fresh ? shared.trigger_at : 0;
+    v.fresh = 0;
     const u32 carrier = md::transpose(pitch[0], fmp::tune(p[TUNE]));
     fmp::Ramp s[3];
-    i32 sum = 0;
     for (unsigned k = 0; k < 3; ++k) {
         const i32 control = p[2 * k + 1];
         fmp::Op& m = v.m[k];
@@ -442,16 +463,20 @@ inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitc
             v.cached |= 8u << k;
         }
         // fmp::target(m, control, depth(control), fresh), from the kept values.
-        i32 reach = kept.depth;
+        i32 reach = kept.depth, before = kept.depth;
+        if (fmp::decays(control)) before = multiply(kept.depth, multiply(m.envelope, kept.decay));
+        if (fresh) m.envelope = md::one;
         if (fmp::decays(control)) {
             if (!fresh) m.envelope = multiply(m.envelope, kept.decay);
             reach = multiply(kept.depth, m.envelope);
         }
         const i32 index = multiply(reach, kept.gain);
-        s[k].plan(m.swing, fmp::swing(index, m.increment), fresh);
-        sum += index;
+        if (at)
+            s[k].plan(m.swing, fmp::swing(multiply(before, kept.gain), m.increment), fmp::swing(index, m.increment), at,
+                      m.increment);
+        else
+            s[k].plan(m.swing, fmp::swing(index, m.increment));
     }
-    if (fresh) v.carrier = fmp::carrier_start(sum);
     i32 swings[opxy::block_frames];
     fmp::first_swing(swings, v.m[0], s[0]);
     fmp::add_swing(swings, v.m[1], s[1]);
@@ -499,7 +524,6 @@ inline void reset(State& v, Common& shared, u32) {
     v.carrier = 0;
     fmp::start(v.m1);
     fmp::start(v.m2);
-    v.m1.swing = v.m2.swing = 0;
     v.sweep = v.lift = 0;
     v.stale = 1;
     trigger(v, shared);
@@ -544,8 +568,9 @@ inline u32 times(u32 increment, i32 factor_q24) {
     return factor_q24 < 0 ? 0u - r : r;
 }
 
-inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitch pitch) {
+inline void render(State& v, Common& shared, opxy::Output out, const i32* p, opxy::Pitch pitch) {
     const bool fresh = v.fresh != 0;
+    const unsigned at = fresh ? shared.trigger_at : 0;
     // Only when a control or the key has moved.
     u32 moved = v.stale | (pitch[0] ^ v.seen_pitch);
     for (unsigned c = 0; c < 8; ++c) moved |= static_cast<u32>(p[c] ^ v.seen[c]);
@@ -567,10 +592,19 @@ inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitc
         b.gain2 = fmp::dyn_filter(v.m2.increment);
         b.fb = fmp::feedback(p[FB2]);
     }
+    // A note landing inside the block: the frames before it go on as without it.
+    u32 increment = 0;
+    i32 swing1 = 0, swing2 = 0;
+    if (at) {
+        increment = times(b.base, (1 << 24) + multiply(b.sweep_by, multiply(v.sweep, b.sweep_decay)));
+        const u32 speed = increment > 0x7fffffffu ? 0u - increment : increment;
+        const i32 x = b.steps + multiply(b.lift_by, multiply(v.lift, b.lift_decay));
+        swing1 = fmp::swing(multiply(fmp::depth_at(x), fmp::dyn_filter(speed)), speed);
+        const i32 r = fmp::decays(p[ENV2]) ? multiply(fmp::quarter_turn, multiply(v.m2.envelope, b.decay2)) : b.reach2;
+        swing2 = fmp::swing(multiply(r, b.gain2), v.m2.increment);
+    }
     if (fresh) {
-        v.carrier = 0;
-        fmp::start(v.m1);
-        fmp::start(v.m2);
+        v.m2.envelope = md::one;
         v.sweep = v.lift = md::one;
         v.fresh = 0;
     } else {
@@ -596,10 +630,16 @@ inline void render(State& v, Common&, opxy::Output out, const i32* p, opxy::Pitc
         reach = multiply(fmp::quarter_turn, v.m2.envelope);
     }
     const i32 i2 = multiply(reach, b.gain2);
-    if (fresh) v.carrier = fmp::carrier_start(i1 + i2);
     fmp::Ramp s1, s2;
-    s1.plan(v.m1.swing, fmp::swing(i1, m1_speed), fresh);
-    s2.plan(v.m2.swing, fmp::swing(i2, v.m2.increment), fresh);
+    if (at) {
+        const u32 after = v.m1.increment;
+        v.m1.increment = increment;
+        s1.plan(v.m1.swing, swing1, fmp::swing(i1, m1_speed), at, after);
+        s2.plan(v.m2.swing, swing2, fmp::swing(i2, v.m2.increment), at, v.m2.increment);
+    } else {
+        s1.plan(v.m1.swing, fmp::swing(i1, m1_speed));
+        s2.plan(v.m2.swing, fmp::swing(i2, v.m2.increment));
+    }
     // M2's first: md::add doesn't mind the order, and only M2 can have feedback.
     i32 swings[opxy::block_frames];
     fmp::own_swing(swings, v.m2, s2, b.fb);

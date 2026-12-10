@@ -8,12 +8,15 @@
  * to sleep (not rendered) until the next one.
  */
 #include "engine.h"
+#include "zsel.h"
 #include "cv.h"
 #include "diag.h"
 #include "fx.h"
 #include "grains.h"
 #include "hw.h"
 #include "interp.h"
+#include "ops.h"
+#include "mix_fx.h"
 #include "panel.h"
 #include "pitch.h"
 #include "prof.h"
@@ -21,10 +24,16 @@
 #include "systime.h"
 #include "tlock.h"
 #include "voices.h"
+#include "wavelist.h"
 
 #include <arm_neon.h>
 #include <stddef.h>
 #include <string.h>
+
+static inline int param_ch(int ch)
+{
+    return preset.ch[ch].mode == MODE_STEREO ? preset_param_channel(ch) : ch;
+}
 
 #define VOICE_RATE      44100.0f
 #define MAX_STEP        (4u << 16)      /* +24 semitones */
@@ -38,6 +47,7 @@
 #define OVERLOAD_US     600u            /* per 32 frames (667 us) */
 #endif
 #define OVERLOAD_BLOCKS 16              /* 32-frame windows in a row */
+#define STEAL_SPANS     4               /* over-budget windows before the guard steals one instance each */
 #define OVERLOAD_HOLD   (AUDIO_RATE / AUDIO_BLOCK)  /* triggers ignored ~1 s after a trip */
 #define FADE_BLOCKS     (8 * BLOCKS_PER_32)     /* latch release: ~5 ms to silence */
 #define DEFER_BLOCKS    (64 * BLOCKS_PER_32)    /* a trigger waits this long for its machine */
@@ -49,12 +59,10 @@
 #define HUSH_BLOCKS     (8 * BLOCKS_PER_32)     /* engine_hush: ~5 ms fade to silence */
 
 struct rt {
-    uint8_t machine;            /* voice in *state */
+    uint8_t machine;            /* voice in *state, 0 until prepared */
     uint8_t asleep;
-    volatile uint8_t ready_machine;     /* voice in *spare, valid when ready */
-    volatile uint8_t ready;
-    unsigned salt, ready_salt;          /* mdkit_noise_salt of *state, *spare */
-    uint8_t *state, *spare;
+    unsigned salt;                      /* mdkit_noise_salt of *state */
+    uint8_t *state;
     uint8_t applied[CONTROLS];
     uint16_t quiet;
     uint8_t fade;                       /* blocks left of a release fade */
@@ -79,12 +87,20 @@ struct rt {
     uint8_t ctl_ok;
     int ctl_cents, ctl_level, ctl_bits;
     float ctl_at_k, ctl_rl_k;
+    /* Machine control clocks: relatch (a preset load) moves the controls
+     * straight to their values; while asleep the clock still runs (idle),
+     * idle_acc counts 44.1 kHz frames toward its next 32-frame block. */
+    uint8_t relatch;
+    uint32_t idle_acc;
+    const struct wave_set *waves;       /* what the voice in *state was given (VF_WAVES); WAVES_NONE: nothing yet */
+    uint32_t waves_gen;                 /* wavelist_gen when it was given */
 };
+#define WAVES_NONE ((const struct wave_set *)1)
 
 /* A sample voice: one per output channel, used while its machine is Off. */
 enum { ENV_ATTACK, ENV_RELEASE };
 struct svoice {
-    uint8_t on, stage, zone, looping, rev, adv, tail;
+    uint8_t on, stage, zone, looping, rev, tail;
     float last;                 /* output before the envelope; held in the tail */
     int16_t smp;
     const int32_t *x;
@@ -103,14 +119,38 @@ struct svoice {
     float at_c, rl_c;
     int64_t *trace;             /* grains: each frame's position, while rendering */
     uint8_t unread;             /* grains replace its output: positions only */
+    uint8_t ch, slot;           /* its channel and interpolator slot */
 };
 
 static int64_t sv_limit(const struct svoice *v);
-/* Two states per channel: the main loop initializes the spare (PI voices
- * zero ~271 KB, far longer than a block) and the IRQ swaps it in. */
-static uint8_t states[CHANNELS][2][VOICE_STATE_MAX] __attribute__((aligned(16)));
-static struct rt rt[CHANNELS];
+/* One state per zone and one spare per channel: the main loop initializes
+ * the spare for a zone (PI voices zero ~271 KB, far longer than a block)
+ * and the IRQ swaps it in. Not zeroed at boot: every state is initialized
+ * before its zone's instance is used. */
+static uint8_t states[CHANNELS][ZONES][VOICE_STATE_MAX] __attribute__((section(".noinit.states"), aligned(16)));
+static uint8_t spare[CHANNELS][VOICE_STATE_MAX] __attribute__((section(".noinit.spare"), aligned(16)));
+/* A zone's source instance: a machine voice with its envelope. A sample
+ * zone plays on the channel's shared voice sv[]. */
+struct zinst {
+    struct rt r;
+    struct svoice sv;
+    uint8_t src;                /* what fired the note */
+    uint16_t delay;             /* its START DELAY in frames */
+    uint32_t born;              /* block of its trigger */
+    float peak;
+    float tail;                 /* its last output frame, as mixed */
+    float g;                    /* its XFADE weight, as last rendered */
+    float hold[CV_INPUTS];      /* HOLD: the CV inputs at its trigger */
+    uint8_t held;
+};
+static struct zinst zi[CHANNELS][ZONES];
 static struct svoice sv[CHANNELS];
+
+static const struct svoice *slot_voice(int slot)
+{
+    slot = slot < 0 ? 0 : slot >= CHANNELS * (ZONES + 1) ? CHANNELS * (ZONES + 1) - 1 : slot;
+    return slot < CHANNELS ? &sv[slot] : &zi[(slot - CHANNELS) / ZONES][(slot - CHANNELS) % ZONES].sv;
+}
 /* sampler_render's controls, as rt's ctl_. */
 static struct sctl {
     uint8_t ok, g_ok;
@@ -118,7 +158,31 @@ static struct sctl {
     float am, at_k, rl_k;
     int g_db;                   /* g = the gain of g_db at am */
     float g_am, g;
-} sctl[CHANNELS];
+} sctl[INTERP_SLOTS];
+/* Per channel, over its zones' instances. cur: the zone the position
+ * points at; mach: bit per machine instance that is on; pending: zone + 1 the spare is being prepared for
+ * (ready: the IRQ swaps it in); want: zone + 1 a deferred trigger waits for. */
+static struct zchan {
+    uint8_t cur, mach, smp, pending, want, chunked;
+    volatile uint8_t ready;
+    uint8_t ready_machine;
+    unsigned ready_salt;
+    uint8_t *spare;
+    float zsd;                  /* splice offset of a take-over between sources */
+    float last;                 /* the channel's last output frame */
+    uint8_t carry, carry_hand, carry_stage;     /* a take-over's envelope for sv_trigger */
+    float carry_env;
+    int16_t zv;                 /* the virtual voltage of RANDOM / ADVANCE, 0.01 V */
+    uint8_t zv_set, k;          /* zv is valid; ADVANCE's counter */
+    uint8_t multi;              /* MIX XFADE / ALL: sample and machine zones sound as instances */
+    uint8_t pa, pb, want_b;     /* XFADE's pair (zone + 1, 0 none), a deferred trigger's lower zone */
+    float pt, want_t;           /* weight of the pair's lower zone */
+    uint8_t hold_set, upd;      /* hold_last is valid; zones whose meter this block set */
+    float hold_last[CV_INPUTS]; /* the CV inputs at the channel's latest trigger (HOLD ALL) */
+} zc[CHANNELS];
+static uint32_t rng_state = 22222;
+static uint8_t defer_hit, mach_mask;    /* mach_mask: channels with a machine zone this block */
+static uint8_t zp_live[CHANNELS];        /* zones with a nonzero meter */
 static uint8_t revcv[CHANNELS];
 volatile uint8_t engine_buttons;
 volatile uint8_t engine_virtual_buttons;
@@ -154,9 +218,11 @@ static uint8_t last_gates;
 /* Frames of this block (bit per frame) each gate input is high. */
 static uint32_t gate_held[CHANNELS];
 _Static_assert(AUDIO_BLOCK <= 32, "gate_held is a frame mask");
+_Static_assert(INTERP_SLOTS == CHANNELS * (ZONES + 1), "interpolator slots");
 _Static_assert(SDELAY_MAX * (AUDIO_RATE / 10000) / AUDIO_BLOCK + 1 < HELD_BLOCKS, "held_hist too short");
 volatile uint8_t engine_preset_cv_in[PCV_COUNT];
 static unsigned overload_run, overload_hold;
+static float steal_tail[CHANNELS];      /* stolen instances: last output, ramped out next block */
 /* engine_hush: requested (main loop), blocks of fade left, and done (IRQ:
  * silent, voices stopped, triggers held in hush_fire). */
 static volatile uint8_t hush_req, hushed;
@@ -174,15 +240,18 @@ static float chout[2][CHANNELS][AUDIO_BLOCK + 4] __attribute__((aligned(16)));
  * doesn't change the depth, measured), this block's and the last. */
 static float chmod[2][CHANNELS][AUDIO_BLOCK + 4] __attribute__((aligned(16)));
 static unsigned chout_cur;
-static struct grain_state grain_st[CHANNELS];
-static uint8_t grain_live, grain_right_ok;
-static float grain_right[CHANNELS][AUDIO_BLOCK] __attribute__((aligned(16)));
+/* Grain and Time Lock state per sample voice: the channel's shared voice at
+ * IX(ch, -1), zone z's instance at IX(ch, z). */
+#define IX(ch, inst)    ((inst) < 0 ? (ch) : CHANNELS + (ch) * ZONES + (inst))
+static struct grain_state grain_st[INTERP_SLOTS];
+static uint8_t grain_live[INTERP_SLOTS], grain_right_ok[INTERP_SLOTS];
+static float grain_right[INTERP_SLOTS][AUDIO_BLOCK] __attribute__((aligned(16)));
 /* Time Lock on a pair: what the master's lock did at each frame, for its
  * Stereo/Right channel (gain TL_NONE: not mixed; write INT64_MIN: none). */
 #define TL_NONE 0xffffffffu
-static uint8_t tl_right_ok;
-static uint32_t tl_rgain[CHANNELS][AUDIO_BLOCK];
-static int64_t tl_rsum[CHANNELS][AUDIO_BLOCK], tl_rwrite[CHANNELS][AUDIO_BLOCK];
+static uint8_t tl_right_ok[INTERP_SLOTS], right_ok_set;
+static uint32_t tl_rgain[INTERP_SLOTS][AUDIO_BLOCK];
+static int64_t tl_rsum[INTERP_SLOTS][AUDIO_BLOCK], tl_rwrite[INTERP_SLOTS][AUDIO_BLOCK];
 static uint8_t fx_tail[CHANNELS];
 static unsigned chunk_cost;     /* this block's internal blocks, by worst_us */
 #ifdef CHUNK_TRACE
@@ -197,6 +266,7 @@ static uint8_t chout_done, pm_srcs;
 static const int32_t (*sample_in)[2];
 volatile struct engine_status engine_status;
 volatile int16_t engine_value[CHANNELS][D_COUNT];
+volatile int16_t engine_zvalue[CHANNELS][ZONES][CONTROLS];
 volatile uint8_t engine_zone_lock[CHANNELS];
 volatile int engine_scope_ch;
 volatile int8_t engine_scope_min[SCOPE_N], engine_scope_max[SCOPE_N];
@@ -246,35 +316,241 @@ static unsigned pair_salt(int ch, int pc, int machine)
     return pc != ch && machine ? (0x9e3779u * (unsigned)ch) & 0xffffffu : 0u;
 }
 
+/* Zone z of channel ch as it plays: on a Stereo/Right channel a zone the
+ * right does not hold mirrors the master's (a stereo sample's side flipped
+ * by the caller). */
+static const struct zone_cfg *zsrc_right(int ch, int z, const struct zone_cfg *own)
+{
+    const struct zone_cfg *m = &preset.ch[param_ch(ch)].s.zone[z];
+
+    return ZONE_LIVE(m) ? m : own;
+}
+
+static inline const struct zone_cfg *zsrc(int ch, int z)
+{
+    const struct zone_cfg *own = &preset.ch[ch].s.zone[z];
+
+    return preset.ch[ch].mode == MODE_STEREO && !ZONE_LIVE(own) ? zsrc_right(ch, z, own) : own;
+}
+
+static int zmirrored(int ch, int z)
+{
+    return zsrc(ch, z) != &preset.ch[ch].s.zone[z];
+}
+
+static int has_machine_zone(int ch)
+{
+    const struct sampler_cfg *s = &preset.ch[ch].s;
+
+    for (int z = 0; z < ZONES; z++) {
+        if (!ZONE_LIVE(&s->zone[z])) {
+            break;
+        }
+        if (s->zone[z].machine) {
+            return 1;
+        }
+    }
+    if (preset.ch[ch].mode == MODE_STEREO) {
+        const struct sampler_cfg *m = &preset.ch[param_ch(ch)].s;
+
+        for (int z = 0; z < ZONES; z++) {
+            if (!ZONE_LIVE(&s->zone[z]) && m->zone[z].machine) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* PO_ range class of a channel: 0 samples, 1 machines, 2 both (the union). */
+static int chan_kind(int ch)
+{
+    int smp = 0, mac = 0;
+
+    for (int z = 0; z < ZONES; z++) {
+        const struct zone_cfg *zn = zsrc(ch, z);
+
+        smp |= zn->smp != 0;
+        mac |= zn->machine != 0;
+    }
+    return mac ? 1 + smp : 0;
+}
+
+static int has_sample_zone(const struct sampler_cfg *s)
+{
+    for (int z = 0; z < ZONES; z++) {
+        if (s->zone[z].smp) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sleep_voice(struct rt *r);
+static void env_rest(struct svoice *v);
+
+static int inst_ready(int ch, int z, int m)
+{
+    return zi[ch][z].r.machine == m && zi[ch][z].r.salt == pair_salt(ch, param_ch(ch), m);
+}
+
+static int zone_needs(int ch, int z)
+{
+    int m = zsrc(ch, z)->machine;
+
+    return m && m < VOICE_COUNT && !inst_ready(ch, z, m);
+}
+
+/* Swaps a prepared spare in as its zone's state (the IRQ's, or a profile's). */
+static void inst_swap(int ch)
+{
+    struct zchan *q = &zc[ch];
+    struct rt *r = &zi[ch][q->pending - 1].r;
+    uint8_t *old = r->state;
+
+    r->state = q->spare;
+    q->spare = old;
+    r->machine = q->ready_machine;
+    r->salt = q->ready_salt;
+    memset(r->applied, 0xff, sizeof(r->applied));
+    r->waves = WAVES_NONE;
+    r->fifo_n = 0;
+    r->phase = 0;
+    r->ctl_ok = 0;
+    sleep_voice(r);
+    env_rest(&zi[ch][q->pending - 1].sv);
+    q->mach &= (uint8_t)~(1u << (q->pending - 1));
+    __asm__ volatile("dmb" ::: "memory");
+    q->pending = 0;
+    q->ready = 0;
+}
+
+#ifdef PROFILE_CVWAVE
+#ifndef PROFILE_CVWAVE_SEC
+#define PROFILE_CVWAVE_SEC 2u
+#endif
+#ifndef PROFILE_CVWAVE_DIV
+#define PROFILE_CVWAVE_DIV 1u
+#endif
+/* A triangle, +-5 V with a 2 s period, on every channel's CV input A
+ * (CVWAVE=3: a +-4 V square).
+ * CVWAVE=2: it only moves on blocks where channel 1 triggers (a
+ * sample-and-hold reference for HOLD). */
+static void cvwave(void)
+{
+    static float held;
+    unsigned period = PROFILE_CVWAVE_SEC * AUDIO_RATE / AUDIO_BLOCK / PROFILE_CVWAVE_DIV, p = block_now % period;
+    float t = (float)p / (float)period, v = t < 0.5f ? -5.0f + 20.0f * t : 15.0f - 20.0f * t;
+
+#if PROFILE_CVWAVE == 2
+    held = ui_trig[0] ? v : held;
+    v = held;
+#endif
+#if PROFILE_CVWAVE == 3
+    v = t < 0.5f ? 4.0f : -4.0f;
+#endif
+    (void)held;
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        cv_volts[ch * 3] = v;
+    }
+}
+#endif
+
 void engine_service(void)
 {
-    if (!rt[0].state) {
+    if (!zc[0].spare) {
         interp_init();
         for (int ch = 0; ch < CHANNELS; ch++) {
-            rt[ch].state = states[ch][0];
-            rt[ch].spare = states[ch][1];
+            zc[ch].spare = spare[ch];
+            sv[ch].ch = (uint8_t)ch;
+            sv[ch].slot = (uint8_t)ch;
+            for (int z = 0; z < ZONES; z++) {
+                zi[ch][z].r.state = states[ch][z];
+                zi[ch][z].sv.ch = (uint8_t)ch;
+                zi[ch][z].sv.slot = (uint8_t)(CHANNELS + ch * ZONES + z);
+            }
         }
     }
     for (int ch = 0; ch < CHANNELS; ch++) {
-        struct rt *r = &rt[ch];
-        int pc = preset_param_channel(ch), m = preset.ch[pc].machine;
-        unsigned salt = pair_salt(ch, pc, m);
+        struct zchan *q = &zc[ch];
+        int pc = param_ch(ch), pick = -1;
 
-        if (r->ready || (m == r->machine && salt == r->salt) || m >= VOICE_COUNT) {
+        if (q->ready) {
             continue;
         }
+        for (int k = -2; k < ZONES && pick < 0; k++) {
+            int z = k == -2 ? q->want - 1 : k == -1 ? q->cur : k;
+
+            if (z >= 0 && z < ZONES && zone_needs(ch, z)) {
+                pick = z;
+            }
+        }
+        if (pick < 0) {
+            continue;
+        }
+        int m = zsrc(ch, pick)->machine;
+        unsigned salt = pair_salt(ch, pc, m);
+
         if (voices[m]) {
             unsigned keep = mdkit_noise_salt;
             mdkit_noise_salt = salt;
-            voices[m]->ops->init(r->spare);
+            voices[m]->ops->init(q->spare);
             mdkit_noise_salt = keep;
         }
-        r->ready_salt = salt;
-        r->ready_machine = (uint8_t)m;
+        q->ready_salt = salt;
+        q->ready_machine = (uint8_t)m;
+        q->pending = (uint8_t)(pick + 1);
         __asm__ volatile("dmb" ::: "memory");
-        r->ready = 1;
+        q->ready = 1;
     }
     fx_poll();
+}
+
+int engine_zones_pending(void)
+{
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        if (zc[ch].ready) {
+            return 1;
+        }
+        for (int z = 0; z < ZONES; z++) {
+            if (zone_needs(ch, z)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void engine_zones_swap(void)
+{
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        if (zc[ch].ready) {
+            inst_swap(ch);
+        }
+    }
+}
+
+/* The Delay's tempo for the tempo-linked machines; a stopped clock keeps the last one, none yet is 120 BPM. */
+static uint32_t delay_bpm10(void)
+{
+    static uint32_t last = 1200;
+    uint32_t b = mix_fx_bpm10();
+
+    last = b ? b : last;
+    return last;
+}
+
+/* A channel's pitch in cents as its current zone's machine plays it, INT32_MIN
+ * unless that is a pitched machine (a sample's pitch is relative to its own root). */
+static int32_t source_cents(int ch)
+{
+    const struct rt *s = &zi[ch][zc[ch].cur].r;
+    const struct voice_desc *d = s->machine < VOICE_COUNT && zsrc(ch, zc[ch].cur)->machine ? voices[s->machine] : 0;
+
+    if (!d || !(d->flags & VF_PITCH_IN) || !s->ctl_ok) {
+        return INT32_MIN;
+    }
+    return s->ctl_cents;
 }
 
 static int is_master(int ch)
@@ -367,9 +643,9 @@ static void preset_cv_scan(void)
     }
 }
 
-void engine_diag(int ch, uint32_t w[4])
+void engine_diag(int d, uint32_t w[4])
 {
-    const struct svoice *v = &sv[ch & 7];
+    const struct svoice *v = d >> 8 ? slot_voice((d >> 8) - 1) : &sv[d & 7];
 
     w[0] = (uint32_t)v->x;
     w[1] = (uint32_t)(v->pos >> 32);
@@ -378,15 +654,64 @@ void engine_diag(int ch, uint32_t w[4])
            (uint32_t)(uint16_t)v->smp << 16;
 }
 
-float engine_cv(int src, int ch)
+/* HOLD: an instance renders with the CV inputs as they were at its trigger
+ * (cv_hold). PITCH holds only the reads made with cv_pitch set (pitch-class
+ * routes); ALL every one. */
+static const float *cv_hold;
+static uint8_t cv_hold_all, cv_pitch;
+
+static inline float cv_at(const volatile float *t, int src, int ch)
 {
     if (src >= CV_REL_A && src <= CV_REL_C) {
-        return cv_volts[ch * 3 + (src - CV_REL_A)];
+        return t[ch * 3 + (src - CV_REL_A)];
     }
     if (src >= CV_ABS && src < CV_SRC_COUNT) {
-        return cv_volts[src - CV_ABS];
+        return t[src - CV_ABS];
     }
     return 0.0f;
+}
+
+float engine_cv(int src, int ch)
+{
+    return cv_hold && (cv_hold_all || cv_pitch) ? cv_at(cv_hold, src, ch) : cv_at(cv_volts, src, ch);
+}
+
+/* The live input: zone selection is never held. */
+static inline float cv_live(int src, int ch)
+{
+    return cv_at(cv_volts, src, ch);
+}
+
+static void hold_begin(const struct sampler_cfg *s, const float *snap)
+{
+    if (s->hold != ZH_NONE && snap) {
+        cv_hold = snap;
+        cv_hold_all = s->hold == ZH_ALL;
+    }
+}
+
+static void hold_end(void)
+{
+    cv_hold = 0;
+    cv_hold_all = cv_pitch = 0;
+}
+
+static void cv_snapshot(float *d)
+{
+    for (int i = 0; i < CV_INPUTS; i++) {
+        d[i] = cv_volts[i];
+    }
+}
+
+/* A trigger's snapshot; HOLD ALL also holds the channel-wide destinations
+ * (EQ, filter, sends, grain fields) at it. */
+static void hold_take(struct zchan *q, int pc, const struct sampler_cfg *s)
+{
+    cv_snapshot(q->hold_last);
+    q->hold_set = 1;
+    if (s->hold == ZH_ALL) {
+        fx_hold(pc, q->hold_last);
+    }
 }
 
 /* Units per volt at amount 1.00, by destination. */
@@ -408,18 +733,31 @@ static int clampi(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static int modulated(const struct channel_cfg *c, int ch, int d, int base, int lo, int hi)
+static int mod_calc(const struct mod *m, int ch, int d, int base, int lo, int hi)
 {
-    const struct mod *m = &c->mod[d];
     int v = base;
 
     if (m->src != CV_OFF) {
+        uint8_t keep = cv_pitch;
+        cv_pitch |= d == D_PITCH;
         float dv = engine_cv(m->src, ch) * per_volt(d) * (float)m->amt * 0.01f;
+        cv_pitch = keep;
         v += (int)(dv + (dv < 0 ? -0.5f : 0.5f));
     }
-    v = clampi(v, lo, hi);
+    return clampi(v, lo, hi);
+}
+
+static int modulated_m(const struct mod *m, int ch, int d, int base, int lo, int hi)
+{
+    int v = mod_calc(m, ch, d, base, lo, hi);
+
     engine_value[vslot >= 0 ? vslot : ch][d] = (int16_t)v;
     return v;
+}
+
+static int modulated(const struct channel_cfg *c, int ch, int d, int base, int lo, int hi)
+{
+    return modulated_m(&c->mod[d], ch, d, base, lo, hi);
 }
 
 /* Control-rate work (modulated parameters, mix gains) runs once per 32
@@ -528,21 +866,6 @@ static void resample_pos(const float *x, const uint32_t *pos, float *out, unsign
     }
 }
 
-/* Multiplies buf by a gain going linearly from g0 (exclusive) to g1. */
-static void gain_ramp(float *buf, unsigned frames, float g0, float g1)
-{
-    if (g0 == g1) {
-        for (unsigned f = 0; f < frames; f += 4) {
-            vst1q_f32(buf + f, vmulq_n_f32(vld1q_f32(buf + f), g1));
-        }
-        return;
-    }
-    float d = (g1 - g0) / (float)frames;
-    for (unsigned f = 0; f < frames; f++) {
-        buf[f] *= g0 + d * (float)(f + 1);
-    }
-}
-
 /* Debug builds: every sample read is checked against the playing voice's
  * plane and guard frames (chk_voice sets the window). */
 #ifdef A8_DEBUG
@@ -630,6 +953,9 @@ void engine_samples_stop(void)
     __asm__ volatile("mrs %0, cpsr\n cpsid i" : "=r"(f) :: "memory");
     for (int ch = 0; ch < CHANNELS; ch++) {
         sv[ch].on = 0;
+        for (int z = 0; z < ZONES; z++) {
+            zi[ch][z].sv.on = 0;
+        }
     }
     __asm__ volatile("msr cpsr_c, %0" :: "r"(f) : "memory");
 }
@@ -674,7 +1000,7 @@ static void chk_voice(const struct svoice *v)
 
 static const struct sample *zone_sample(int zch, int z)
 {
-    int i = preset.ch[zch].s.zone[z].smp - 1;
+    int i = zsrc(zch, z)->smp - 1;
 
     if (!samples_valid(i) || samples[i].state != SMP_READY) {
         return 0;
@@ -684,27 +1010,134 @@ static const struct sample *zone_sample(int zch, int z)
 
 static int zone_count(int zch)
 {
-    int n = 0;
+    int n = zones_count(&preset.ch[zch].s);
 
-    while (n < ZONES && preset.ch[zch].s.zone[n].smp) {
-        n++;
+    if (preset.ch[zch].mode == MODE_STEREO) {
+        int mn = zones_count(&preset.ch[param_ch(zch)].s);
+
+        n = n > mn ? n : mn;
     }
     return n;
 }
 
-static int zone_for(const struct sampler_cfg *s, const struct zone_cfg *zones, int pc, int n, int zch)
+/* The list whose MinVoltages select on a Stereo/Right channel: the master's
+ * until the right holds more zones or a boundary of its own. */
+static const struct zone_cfg *zone_list(int zch)
 {
-    int lock = engine_zone_lock[zch], mv = (int)(engine_cv(s->zones_cv, pc) * 100.0f + (s->zones_cv ? 0.5f : 0.0f));
+    int pc = param_ch(zch);
+
+    if (pc != zch) {
+        return zones_bounds(&preset.ch[pc].s, &preset.ch[zch].s);
+    }
+    return preset.ch[zch].s.zone;
+}
+
+static int8_t zlast[CHANNELS];
+
+/* The zone CV in mV, rounded to nearest. */
+static int zone_mmv(const struct sampler_cfg *s, int pc)
+{
+    float v = cv_live(s->zones_cv, pc) * 1000.0f;
+
+    return (int)(v + (v < 0.0f ? -0.5f : 0.5f));
+}
+
+/* Stock switches zones with a dead band about each boundary, from the zone
+ * it picked last (a trigger's pick included); cur: the sounding zone, or -1
+ * for that one. */
+static int zone_hyst(int zch, const int16_t *minv, int n, int mmv, int cur)
+{
+    int z = zsel_zone_from(minv, n, mmv, cur < 0 ? zlast[zch] - 1 : cur);
+
+    zlast[zch] = (int8_t)(z + 1);
+    return z;
+}
+
+static int zone_for(const struct sampler_cfg *s, const struct zone_cfg *zones, int pc, int n, int zch, int cur)
+{
+    int lock = engine_zone_lock[zch];
+    int16_t minv[ZONES];
 
     if (lock && lock <= n) {
         return lock - 1;
     }
-    for (int z = 0; z < n - 1; z++) {
-        if (mv >= zones[z].minv) {
-            return z;
-        }
+    for (int z = 0; z < n; z++) {
+        minv[z] = zones[z].minv;
     }
-    return n - 1;
+    return zone_hyst(zch, minv, n, zone_mmv(s, pc), cur);
+}
+
+/* MIX XFADE / ALL: a pick is the zones a trigger (or CONTINUOUS block) plays.
+ * a, b: the XFADE pair, b -1 for one zone, t the weight of b; cur: the zone
+ * the voltage falls in. */
+struct zpick {
+    int a, b, cur;
+    float t;
+};
+
+#ifdef PROFILE_ZLOG
+static void zlog_zv(int ch, int zv);
+#endif
+
+/* A channel's zone list as selection math sees it. */
+struct zctx {
+    int16_t minv[ZONES];
+    int n, lo, hi, mv;
+};
+
+static void zctx_get(struct zctx *x, int zch, const struct sampler_cfg *s, int n)
+{
+    const struct zone_cfg *zl = zone_list(zch);
+
+    for (int i = 0; i < n; i++) {
+        x->minv[i] = zl[i].minv;
+    }
+    x->n = n;
+    zsel_span(x->minv, n, s->range, &x->lo, &x->hi);
+}
+
+/* RANDOM and ADVANCE move the channel's virtual voltage x->mv: the zone
+ * stock's index pick (STEP ZONE, BY ZONE) names, or -1 (the voltage's). */
+static int zone_virtual_x(struct zctx *x, int zch, const struct sampler_cfg *s)
+{
+    struct zchan *q = &zc[zch];
+    int zone;
+
+    if (s->zones_rt == ZSEL_RANDOM) {
+        q->zv = (int16_t)zsel_random(&rng_state, x->minv, x->n, x->lo, x->hi, s->rby, &zone);
+    } else {
+        q->zv = (int16_t)zsel_advance(x->minv, x->n, x->lo, x->hi, s->stepm, s->step, q->zv, q->zv_set, &q->k, &zone);
+    }
+    q->zv_set = 1;
+    x->mv = q->zv;
+#ifdef PROFILE_ZLOG
+    zlog_zv(zch, q->zv);
+#endif
+    return zone;
+}
+
+static int zone_virtual(int zch, const struct sampler_cfg *s, int n)
+{
+    struct zctx x;
+    int zone;
+
+    zctx_get(&x, zch, s, n);
+    zone = zone_virtual_x(&x, zch, s);
+    return zone >= 0 ? zone : zsel_zone(x.minv, n, x.mv);
+}
+
+/* Zone 1's centre: where the first RANDOM / ADVANCE trigger of a load lands. */
+static int zone_first_volts(int zch, const struct sampler_cfg *s, int n)
+{
+    const struct zone_cfg *zl = zone_list(zch);
+    int16_t minv[ZONES];
+    int lo, hi;
+
+    for (int i = 0; i < n; i++) {
+        minv[i] = zl[i].minv;
+    }
+    zsel_span(minv, n, s->range, &lo, &hi);
+    return zsel_centre(minv, n, 0, lo, hi);
 }
 
 /* Loads zone z of channel zch (its sample, side and positions; s gives
@@ -715,11 +1148,10 @@ static int64_t pmod_at(float m, int64_t unit)
     return m == 0.0f ? 0 : (int64_t)(m * (float)unit);
 }
 
-static int sv_zone(struct svoice *v, const struct sampler_cfg *s, const struct zone_cfg *zones, int zch,
-                   int z, int start)
+static int sv_zone(struct svoice *v, const struct sampler_cfg *s, int zch, int z, int start)
 {
     const struct sample *sm = zone_sample(zch, z);
-    const struct zone_cfg *zc = &zones[z];
+    const struct zone_cfg *zc = zsrc(zch, z);
 
     if (!sm) {
         return 0;
@@ -760,7 +1192,7 @@ static int sv_zone(struct svoice *v, const struct sampler_cfg *s, const struct z
     }
     v->zone = (uint8_t)z;
     v->smp = (int16_t)(sm - samples);
-    v->x = sm->plane[zc->side & 1];
+    v->x = sm->plane[zmirrored(zch, z) ? sm->plane[1] != sm->plane[0] && !(zc->side & 1) : zc->side & 1];
     v->pmax = ((int64_t)fr - 1) * FRAME;
     v->start = a;
     v->end = e;
@@ -812,25 +1244,23 @@ static void sv_smooth(struct svoice *v, float *out, unsigned n)
 }
 
 static void sv_trigger(struct svoice *v, const struct sampler_cfg *s, const struct zone_cfg *zones, int zch,
-                       int pc, int n)
+                       int pc, int n, int force)
 {
-    static uint32_t rng = 22222;
     int z;
 
-    if (engine_zone_lock[zch] && engine_zone_lock[zch] <= n) {
+    if (force >= 0) {
+        z = force;
+    } else if (engine_zone_lock[zch] && engine_zone_lock[zch] <= n) {
         z = engine_zone_lock[zch] - 1;
-    } else if (s->zones_rt == ZSEL_RANDOM) {
-        rng = rng * 1664525u + 1013904223u;
-        z = (int)((rng >> 16) % (uint32_t)n);
-    } else if (s->zones_rt == ZSEL_ADVANCE) {
-        z = v->adv % n;
-        v->adv = (uint8_t)((z + 1) % n);
+    } else if (s->zones_rt == ZSEL_RANDOM || s->zones_rt == ZSEL_ADVANCE) {
+        z = zone_virtual(zch, s, n);
     } else {
-        z = zone_for(s, zones, pc, n, zch);
+        z = zone_for(s, zones, pc, n, zch, -1);
     }
     float old = s->splice && v->on && !v->tail ? sv_value(v->x, v->pos > v->pmax ? v->pmax : v->pos, v->k) : 0.0f;
-    if (!sv_zone(v, s, zones, zch, z, 1)) {
+    if (!sv_zone(v, s, zch, z, 1)) {
         v->on = 0;
+        zc[zch].carry = 0;
         return;
     }
     if (s->splice && v->on && !v->tail) {
@@ -845,6 +1275,17 @@ static void sv_trigger(struct svoice *v, const struct sampler_cfg *s, const stru
     v->tail = 0;
     v->stage = ENV_ATTACK;
     v->looping = s->loop_mode != LOOP_OFF;
+    if (zc[zch].carry) {
+        struct zchan *q = &zc[zch];
+
+        if (s->attack_from_current || q->carry_hand) {
+            v->env = q->carry_env;
+        }
+        if (q->carry_hand) {
+            v->stage = q->carry_stage;
+        }
+        q->carry = 0;
+    }
 }
 
 /* While a voice loops, reads at positions inside the loop see it as
@@ -936,7 +1377,7 @@ static void sv_run(const struct svoice *v, const int32_t *x, const int64_t *q, c
         CHK_SPAN(x + (q[f] >> 32) - INTERP_REACH_LO, INTERP_REACH_LO + INTERP_REACH_HI + 1);
     }
 #endif
-    interp_run(v - sv, x, q, kk, out, n);
+    interp_run(v->slot, x, q, kk, out, n);
     CHK_UNWINDOW(v);
 }
 
@@ -992,7 +1433,7 @@ static int sv_boundary(struct svoice *v, int64_t ds)
 {
     int64_t pos = v->pos + ds, w = pos;
 
-    DIAG_IRQ(DT_IRQ_SV_BOUNDARY, v - sv);
+    DIAG_IRQ(DT_IRQ_SV_BOUNDARY, v->ch | (v->slot + 1) << 8);
 
     float old = v->splice && v->looping ? sv_value(v->x, pos < 0 ? 0 : pos > v->pmax ? v->pmax : pos, v->k) : 0.0f;
     int wrap = 0;
@@ -1225,12 +1666,11 @@ static uint32_t held_word(int src, uint32_t block)
             src < TRIG_SRC_AUTO ? (h->latched >> (src - TRIG_SRC_LATCH)) & 1 : 0) ? ~0u : 0u;
 }
 
-/* Frames of this block the gate, button or latch that fired out_ch is
- * held, as it was the note's start delay ago. */
-static uint32_t fired_held(int out_ch)
+/* Frames of this block trigger source src is held, as it was d frames ago
+ * (the note's start delay). */
+static uint32_t fired_held(int src, unsigned d)
 {
-    int src = engine_status.trigger_src[out_ch];
-    unsigned d = note_delay[out_ch], q = d / AUDIO_BLOCK, r = d % AUDIO_BLOCK;
+    unsigned q = d / AUDIO_BLOCK, r = d % AUDIO_BLOCK;
     uint32_t a = held_word(src, block_now - q);
 
     return r ? a << r | held_word(src, block_now - q - 1) >> (AUDIO_BLOCK - r) : a;
@@ -1288,7 +1728,7 @@ static float env_run(struct svoice *v, float e, float a, float r, float *buf, un
 
 /* Envelope over buf[from..n) and the gate logic; held: frames still held.
  * Returns 1 if the voice dies away within, to stop after it has played. */
-static int sv_env(struct svoice *v, const struct sampler_cfg *s, unsigned held, float *buf, unsigned from, unsigned n,
+static int sv_env(struct svoice *v, const struct sampler_cfg *s, int src, unsigned held, float *buf, unsigned from, unsigned n,
                   float at_k, float rl_k)
 {
     uint32_t at = (uint32_t)((float)s->attack * at_k), rl = (uint32_t)((float)s->release * rl_k);
@@ -1302,7 +1742,7 @@ static int sv_env(struct svoice *v, const struct sampler_cfg *s, unsigned held, 
     }
     float a = v->at_c, r = v->rl_c;
     float e = v->env;
-    int src = engine_status.trigger_src[v - sv], ended = 0;
+    int ended = 0;
     unsigned k = held < from ? from : held < n ? held : n;
 
     e = env_run(v, e, a, r, buf, from, k, &ended);
@@ -1331,8 +1771,31 @@ static float smod(const struct sampler_cfg *s, int i, int pc)
 }
 
 /* A route's voltage at each frame of the block, 0 when off. */
-static const float *route_frames(int src, int ch)
+static float hold_buf[12][AUDIO_BLOCK] __attribute__((aligned(16)));
+static unsigned hold_n;
+
+/* A held input as a constant buffer (a block has at most nine routes). */
+static const float *hold_frames(int src, int ch)
 {
+    float *b = hold_buf[hold_n++ % 12];
+    float v = engine_cv(src, ch);
+
+    for (unsigned f = 0; f < AUDIO_BLOCK; f++) {
+        b[f] = v;
+    }
+    return b;
+}
+
+static __attribute__((noinline)) const float *route_held(int src, int ch)
+{
+    return (src >= CV_REL_A && src <= CV_REL_C) || (src >= CV_ABS && src < CV_SRC_COUNT) ? hold_frames(src, ch) : 0;
+}
+
+static inline __attribute__((always_inline)) const float *route_frames(int src, int ch)
+{
+    if (__builtin_expect(cv_hold && (cv_hold_all || cv_pitch), 0)) {
+        return route_held(src, ch);
+    }
     if (src >= CV_REL_A && src <= CV_REL_C) {
         return cv_frames(ch * 3 + (src - CV_REL_A));
     }
@@ -1355,9 +1818,12 @@ static void sroutes_get(struct sroutes *r, const struct channel_cfg *c, int pc)
 {
     const struct sampler_cfg *s = &c->s;
 
+    hold_n = 0;
+    cv_pitch = 1;
     r->pitch = route_frames(c->mod[D_PITCH].src, pc);
     r->expfm = route_frames(s->mod[SM_EXPFM].src, pc);
     r->linfm = route_frames(s->mod[SM_LINFM].src, pc);
+    cv_pitch = 0;
     r->level = route_frames(c->mod[D_LEVEL].src, pc);
     r->expam = route_frames(s->mod[SM_EXPAM].src, pc);
     r->linam = route_frames(s->mod[SM_LINAM].src, pc);
@@ -1538,7 +2004,7 @@ static int grain_pair(int ch)
 
 static int grain_dep(int ch)
 {
-    return preset.ch[ch].mode == MODE_STEREO && preset_param_channel(ch) == ch - 1 &&
+    return preset.ch[ch].mode == MODE_STEREO && param_ch(ch) == ch - 1 &&
            (fx_grain(ch - 1) || tlock_pair(ch - 1)) ? ch - 1 : -1;
 }
 
@@ -1552,8 +2018,8 @@ static void grain_rest(int ch)
     s->heard = GRAIN_PARKED;
 }
 
-static void grain_part(int ch, const struct grain_tuning *t, const struct svoice *v, const int64_t *trace,
-                       const int32_t *steps, int32_t step, float *pre, unsigned from, unsigned n)
+static void grain_part(int ch, int ix, int rix, const struct grain_tuning *t, const struct svoice *v,
+                       const int64_t *trace, const int32_t *steps, int32_t step, float *pre, unsigned from, unsigned n)
 {
     const struct sample *sm = &samples[v->smp];
     int64_t s = v->start >> 32, e = v->end >> 32, ls = v->lstart >> 32, le = v->lend >> 32;
@@ -1579,15 +2045,16 @@ static void grain_part(int ch, const struct grain_tuning *t, const struct svoice
         at[f] = trace[f] == INT64_MIN ? GRAIN_PARKED : (uint32_t)(v->rev ? e - 1 - fr : fr - s);
         st[f] = steps ? steps[f] : step;
     }
-    grain_render(&grain_st[ch], t, &z, pair, at, st, gl, gr, n);
+    grain_render(&grain_st[ix], t, &z, pair, at, st, gl, gr, n);
     for (unsigned f = 0; f < n; f++) {
         pre[f] = (float)gl[f] * (1.0f / 2147483648.0f);
     }
     if (pair) {
         for (unsigned f = 0; f < n; f++) {
-            grain_right[ch + 1][from + f] = (float)gr[f] * (1.0f / 2147483648.0f);
+            grain_right[rix][from + f] = (float)gr[f] * (1.0f / 2147483648.0f);
         }
-        grain_right_ok |= (uint8_t)(2u << ch);
+        grain_right_ok[rix] = 1;
+        right_ok_set = 1;
     }
 }
 
@@ -1665,7 +2132,7 @@ static void sv_unmark(struct svoice *v, const struct sv_mark *m)
  * past a move (the lock re-engaged inside it) is rendered again up to the
  * move from the voice as it was. A wait (the slice ran out) holds the voice
  * without reading it. */
-static void tl_render(int ch, struct svoice *v, const struct svr *r, float *pre, unsigned from, unsigned n)
+static void tl_render(int ch, int rix, struct svoice *v, const struct svr *r, float *pre, unsigned from, unsigned n)
 {
     struct tlock_ch L;
     int64_t trace[AUDIO_BLOCK];
@@ -1679,13 +2146,14 @@ static void tl_render(int ch, struct svoice *v, const struct svr *r, float *pre,
         return;
     }
     if (L.pair) {
-        if (!((tl_right_ok >> (ch + 1)) & 1)) {
+        if (!tl_right_ok[rix]) {
             for (unsigned f = 0; f < AUDIO_BLOCK; f++) {
-                tl_rgain[ch + 1][f] = TL_NONE;
-                tl_rwrite[ch + 1][f] = INT64_MIN;
+                tl_rgain[rix][f] = TL_NONE;
+                tl_rwrite[rix][f] = INT64_MIN;
             }
         }
-        tl_right_ok |= (uint8_t)(2u << ch);
+        tl_right_ok[rix] = 1;
+        right_ok_set = 1;
     }
     for (unsigned f = 0; f < n; f++) {
         trace[f] = INT64_MIN;
@@ -1732,11 +2200,11 @@ static void tl_render(int ch, struct svoice *v, const struct svr *r, float *pre,
         prof_to(stage);
         if (L.pair) {
             for (unsigned j = 0; j < i; j++) {
-                tl_rgain[ch + 1][from + o + j] = lo[j].mixed ? lo[j].gain : TL_NONE;
-                tl_rsum[ch + 1][from + o + j] = lo[j].right;
+                tl_rgain[rix][from + o + j] = lo[j].mixed ? lo[j].gain : TL_NONE;
+                tl_rsum[rix][from + o + j] = lo[j].right;
             }
             if (moved) {
-                tl_rwrite[ch + 1][from + o + i - 1] = to;
+                tl_rwrite[rix][from + o + i - 1] = to;
             }
         }
         if (moved) {
@@ -1782,22 +2250,28 @@ static void tl_right(int ch, struct svoice *v, const struct svr *r, float *pre, 
     }
 }
 
+/* inst >= 0: zone inst's own voice (MIX XFADE / ALL) instead of the channel's
+ * shared one, playing that zone. */
 static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int trig, unsigned off,
-                          float *buf, unsigned frames)
+                          float *buf, unsigned frames, int force, int inst)
 {
     /* Stereo/Right: the master's channel parameters, its own zones (stock). */
     const struct sampler_cfg *s = &c->s;
-    const struct zone_cfg *zones = preset.ch[out_ch].s.zone;
-    struct svoice *v = &sv[out_ch];
-    int n = zone_count(out_ch);
+    const struct zone_cfg *zones = zone_list(out_ch);
+    struct zinst *zin = inst >= 0 ? &zi[out_ch][inst] : 0;
+    struct svoice *v = zin ? &zin->sv : &sv[out_ch];
+    int n = zone_count(out_ch), ix = IX(out_ch, inst), rix = IX(out_ch + 1 < CHANNELS ? out_ch + 1 : out_ch, inst);
+    int src = zin ? zin->src : engine_status.trigger_src[out_ch];
+    unsigned delay = zin ? zin->delay : note_delay[out_ch];
     const struct grain_tuning *gt = out_ch == pc ? fx_grain(pc) : 0;
     int gright = out_ch == pc + 1 && fx_grain(pc);
 
+    force = zin ? inst : force;
     if (!gt) {
-        grain_live &= (uint8_t)~(1u << out_ch);
-    } else if (!((grain_live >> out_ch) & 1)) {
-        grain_start(&grain_st[out_ch], gt, (u32)out_ch);
-        grain_live |= (uint8_t)(1u << out_ch);
+        grain_live[ix] = 0;
+    } else if (!grain_live[ix]) {
+        grain_start(&grain_st[ix], gt, (u32)out_ch);
+        grain_live[ix] = 1;
     }
 
     /* Reverse CV (ours): XOR with Reverse, Schmitt at 1.7/1.5 V, per block. */
@@ -1814,9 +2288,9 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
     }
     if (!trig && !v->on) {
         if (gt) {
-            grain_rest(out_ch);
+            grain_rest(ix);
         }
-        tlock_idle(out_ch);
+        tlock_idle(ix);
         return 0;
     }
     if (v->on && !sv_current(v)) {
@@ -1828,11 +2302,11 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
     }
     /* Realtime zone switches are always smoothed (stock); reversing while
      * playing keeps the position, so there is no step to smooth. */
-    if (v->on && s->zones_rt == ZSEL_CONT) {
-        int z = zone_for(s, zones, pc, n, out_ch);
-        if (z != v->zone) {
+    if (v->on && !zin && s->zones_rt == ZSEL_CONT) {
+        int z = zone_for(s, zones, pc, n, out_ch, v->zone);
+        if (z != v->zone && !zsrc(out_ch, z)->machine) {
             float old = sv_value(v->x, v->pos > v->pmax ? v->pmax : v->pos, v->k);
-            if (!sv_zone(v, s, zones, out_ch, z, 0)) {
+            if (!sv_zone(v, s, out_ch, z, 0)) {
                 v->on = 0;
             } else {
                 v->pos = v->pos < 0 ? 0 : v->pos > v->pmax ? v->pmax : v->pos;
@@ -1863,7 +2337,7 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
             v->splice = keep;
         }
     }
-    struct sctl *k = &sctl[out_ch];
+    struct sctl *k = &sctl[ix];
     if (trig || !k->ok || ctl_block(out_ch)) {
         (void)modulated(c, pc, D_PITCH, c->pitch, SPITCH_MIN, 14400);
         k->level = modulated(c, pc, D_LEVEL, c->level, SLEVEL_MIN, LEVEL_MAX) + (int)(12.04f * smod(s, SM_EXPAM, pc));
@@ -1878,7 +2352,6 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
             v->pmod[i] = m >= -10.0f && m <= 10.0f ? m : 0.0f;
         }
         k->ok = 1;
-        rt[out_ch].ctl_ok = 0;
     }
     int level = k->level, bits = k->bits;
     float am = k->am, at_k = k->at_k, rl_k = k->rl_k;
@@ -1886,12 +2359,12 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
     unsigned done = 0;
     float pre[AUDIO_BLOCK + 4] __attribute__((aligned(16)));
     int32_t steps[AUDIO_BLOCK] __attribute__((aligned(16)));
-    uint32_t held = fired_held(out_ch);
+    uint32_t held = fired_held(src, delay);
     struct sroutes rr;
 
     sroutes_get(&rr, c, pc);
     int live_pts = s->mod[SM_SEND].src || s->mod[SM_LSTART].src || s->mod[SM_LLEN].src;
-    if (live_pts && v->on && !trig && !sv_zone(v, s, zones, out_ch, v->zone, 0)) {
+    if (live_pts && v->on && !trig && !sv_zone(v, s, out_ch, v->zone, 0)) {
         v->on = 0;
     }
     float pmo[AUDIO_BLOCK] __attribute__((aligned(16)));
@@ -1913,7 +2386,7 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
     for (int part = 0; part < 2; part++) {
         unsigned from = part ? at : 0, to = part ? frames : at;
         if (part && trig) {
-            sv_trigger(v, s, zones, out_ch, pc, n);
+            sv_trigger(v, s, zones, out_ch, pc, n, force);
         }
         if (from >= to) {
             continue;
@@ -1925,7 +2398,7 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
             continue;
         }
         const struct sample *sm = &samples[v->smp];
-        const struct zone_cfg *zc = &zones[v->zone];
+        const struct zone_cfg *zc = zsrc(out_ch, v->zone);
         if (v->rate != sm->rate) {
             v->rate = sm->rate;
             v->rate_lp = pitch_rate(sm->rate);
@@ -1943,7 +2416,8 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
         }
         DIAG_IRQ(DT_IRQ_SV_ENV, out_ch);
         unsigned hold = held_run(held, from, to - from);
-        int ended = sv_env(v, s, part && trig && !hold ? to - from : hold, ev, 0, to - from, at_k, rl_k);
+        int ended = sv_env(v, s, src, part && trig && !hold ? to - from : hold, ev, 0,
+                           to - from, at_k, rl_k);
         if (level_rt) {
             sroutes_gain(&rr, c, zc->level, buf, ev, from, to);
         } else {
@@ -1989,21 +2463,21 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
         }
         if (gt || gright) {
             sv_render(v, &sr, pre, 0, to - from);
-        } else if (out_ch == pc + 1 && (tl_right_ok >> out_ch) & 1) {
-            tl_right(out_ch, v, &sr, pre, from, to - from);
+        } else if (out_ch == pc + 1 && tl_right_ok[ix]) {
+            tl_right(ix, v, &sr, pre, from, to - from);
         } else if (out_ch == pc) {
-            tl_render(out_ch, v, &sr, pre, from, to - from);
+            tl_render(ix, rix, v, &sr, pre, from, to - from);
         } else {
             sv_render(v, &sr, pre, 0, to - from);
         }
         v->trace = 0;
         if (gt) {
             unsigned was = prof_to(PS_GRN);
-            grain_part(out_ch, gt, v, trace, gsteps, gstep, pre, from, to - from);
+            grain_part(out_ch, ix, rix, gt, v, trace, gsteps, gstep, pre, from, to - from);
             prof_to(was);
         } else if (gright) {
             for (unsigned f = from; f < to; f++) {
-                pre[f - from] = (grain_right_ok >> out_ch) & 1 ? grain_right[out_ch][f] : 0.0f;
+                pre[f - from] = grain_right_ok[ix] ? grain_right[ix][f] : 0.0f;
             }
         }
         sample_bits(pre, to - from, bits);
@@ -2014,7 +2488,9 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
         if (ended) {
             v->on = 0;
         }
-        engine_status.zone[out_ch] = v->zone;
+        if (!zin) {
+            engine_status.zone[out_ch] = v->zone;
+        }
         done = 1;
     }
     return done || v->on;
@@ -2023,17 +2499,16 @@ static int sampler_render(int out_ch, int pc, const struct channel_cfg *c, int t
 /* The channel envelope after a machine, as a gain per frame into ev, the
  * voice retriggered at frame off if trig (was_on: it was sounding).
  * Returns 0 if the gain is 1 over the whole block (ev untouched). */
-static int machine_env(int out_ch, const struct sampler_cfg *s, int trig, unsigned off, int was_on,
-                       float at_k, float rl_k, float *ev, unsigned frames, int *ended)
+static int machine_env(struct svoice *v, int src, unsigned delay, const struct sampler_cfg *s, int trig,
+                       unsigned off, int was_on, int hand, float at_k, float rl_k, float *ev, unsigned frames,
+                       int *ended)
 {
-    struct svoice *v = &sv[out_ch];
-    uint32_t held = fired_held(out_ch);
-    int src = engine_status.trigger_src[out_ch];
+    uint32_t held = fired_held(src, delay);
     int releases = s->play_mode == PLAY_GATED || (src >= TRIG_SRC_LATCH && src < TRIG_SRC_AUTO);
     unsigned at = trig ? off : frames;
 
     *ended = 0;
-    if (trig && at == 0) {
+    if (trig && at == 0 && !hand) {
         v->stage = ENV_ATTACK;
     }
     if (v->stage == ENV_ATTACK && !(uint32_t)((float)s->attack * at_k) &&
@@ -2044,10 +2519,12 @@ static int machine_env(int out_ch, const struct sampler_cfg *s, int trig, unsign
     for (int part = 0; part < 2; part++) {
         unsigned from = part ? at : 0, to = part ? frames : at;
         if (part && trig) {
-            if (!s->attack_from_current || !was_on) {
+            if (!(s->attack_from_current || hand) || !was_on) {
                 v->env = 0.0f;
             }
-            v->stage = ENV_ATTACK;
+            if (!hand) {
+                v->stage = ENV_ATTACK;
+            }
             *ended = 0;
         }
         if (from >= to) {
@@ -2064,7 +2541,7 @@ static int machine_env(int out_ch, const struct sampler_cfg *s, int trig, unsign
             ev[f] = 1.0f;
         }
         unsigned hold = held_run(held, from, to - from);
-        *ended |= sv_env(v, s, part && trig && !hold ? to - from : hold, ev + from, 0, to - from, at_k, rl_k);
+        *ended |= sv_env(v, s, src, part && trig && !hold ? to - from : hold, ev + from, 0, to - from, at_k, rl_k);
     }
     return 1;
 }
@@ -2072,7 +2549,7 @@ static int machine_env(int out_ch, const struct sampler_cfg *s, int trig, unsign
 /* Machine output through the sample interpolation kernels (Aliasing),
  * MDELAY frames behind the Hermite path's read; win holds MHIST frames of
  * history, then the block's. pos: per-frame Q16 positions, else frac + f * step. */
-static void machine_alias(int out_ch, const float *win, const uint32_t *pos, uint32_t frac, uint32_t step,
+static void machine_alias(int slot, const float *win, const uint32_t *pos, uint32_t frac, uint32_t step,
                           int alias_x, const int16_t *ax, float *out, unsigned frames)
 {
     int64_t q[AUDIO_BLOCK];
@@ -2086,28 +2563,31 @@ static void machine_alias(int out_ch, const float *win, const uint32_t *pos, uin
         q[f] = ((int64_t)((p >> 16) + MHIST - 3 - MDELAY) << 32) | (int64_t)((p & 0xffffu) << 16);
         kk[f] = (uint16_t)(k < INTERP_SHORT ? k : INTERP_SHORT);
     }
-    interp_run_f(out_ch, win, q, kk, out, frames);
+    interp_run_f(slot, win, q, kk, out, frames);
 }
 
-/* buf times a machine's trim, through voice_clip (voices.h). */
-static void machine_trim(float *buf, unsigned frames, float gain)
+/* buf times gain, ramped linearly from g0 (exclusive) to g1, through voice_clip (voices.h). */
+static void machine_trim(float *buf, unsigned frames, float g0, float g1)
 {
-    const float32x4_t knee = vdupq_n_f32(0.5f), top = vdupq_n_f32(1.5f), zero = vdupq_n_f32(0.0f);
-    const float32x4_t half = vdupq_n_f32(0.5f), g = vdupq_n_f32(gain);
+    const float32x4_t top = vdupq_n_f32(1.5f), k = vdupq_n_f32(4.0f / 27.0f), one = vdupq_n_f32(1.0f);
     const uint32x4_t sign = vdupq_n_u32(0x80000000u);
+    const float32x4_t lane = {1.0f, 2.0f, 3.0f, 4.0f};
+    const float32x4_t d = vdupq_n_f32((g1 - g0) / (float)frames);
+    float32x4_t g = vmlaq_f32(vdupq_n_f32(g0), lane, d), step = vmulq_f32(d, vdupq_n_f32(4.0f));
 
     for (unsigned f = 0; f < frames; f += 4) {
         float32x4_t x = vmulq_f32(vld1q_f32(buf + f), g);
         float32x4_t a = vminq_f32(vabsq_f32(x), top);
-        float32x4_t d = vmaxq_f32(vsubq_f32(a, knee), zero);
-        uint32x4_t y = vreinterpretq_u32_f32(vmlsq_f32(a, vmulq_f32(d, d), half));
-        vst1q_f32(buf + f, vreinterpretq_f32_u32(vorrq_u32(y, vandq_u32(vreinterpretq_u32_f32(x), sign))));
+        float32x4_t y = vmulq_f32(a, vmlsq_f32(one, vmulq_f32(a, a), k));
+        vst1q_f32(buf + f, vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(y),
+                                                           vandq_u32(vreinterpretq_u32_f32(x), sign))));
+        g = vaddq_f32(g, step);
     }
 }
 
 static const struct channel_cfg *cfg_of(int ch)
 {
-    return (eff_on >> ch) & 1 ? &eff[ch] : &preset.ch[preset_param_channel(ch)];
+    return (eff_on >> ch) & 1 ? &eff[ch] : &preset.ch[param_ch(ch)];
 }
 
 /* Only the fields before the zones are read through cfg_of (zones are the
@@ -2133,12 +2613,12 @@ static void pair_effective(void)
         const struct channel_cfg *rc = &preset.ch[ch];
         int pc;
 
-        if (rc->mode != MODE_STEREO || !preset_has_offsets(rc) || (pc = preset_param_channel(ch)) == ch) {
+        if (rc->mode != MODE_STEREO || !preset_has_offsets(rc) || (pc = param_ch(ch)) == ch) {
             continue;
         }
         struct channel_cfg *e = &eff[ch];
         const int16_t *o = rc->ofs;
-        int m = preset.ch[pc].machine != 0;
+        int m = chan_kind(ch);
 
         copy_words(e, &preset.ch[pc], EFF_WORDS);
         e->pitch = (int16_t)preset_offset_apply(PO_PITCH, m, e->pitch, o[PO_PITCH]);
@@ -2154,9 +2634,6 @@ static void pair_effective(void)
         e->s.aliasing = (uint8_t)preset_offset_apply(PO_ALIAS, m, e->s.aliasing, o[PO_ALIAS]);
         e->s.pm_index = (int16_t)preset_offset_apply(PO_PMINDEX, m, e->s.pm_index, o[PO_PMINDEX]);
         e->s.start_delay = (uint16_t)preset_offset_apply(PO_DELAY, m, e->s.start_delay, o[PO_DELAY]);
-        for (int i = 0; i < CONTROLS; i++) {
-            e->ctrl[i] = (uint8_t)preset_offset_apply(PO_CTRL + i, m, e->ctrl[i], o[PO_CTRL + i]);
-        }
         eff_on |= (uint8_t)(1u << ch);
     }
 }
@@ -2190,9 +2667,9 @@ static unsigned chunk_starts(unsigned p, unsigned n)
     return n > first ? (n - first - 1) / CHUNK + 1 : 0;
 }
 
-static void render_ahead(int ch)
+static void render_ahead(int ch, int z)
 {
-    struct rt *r = &rt[ch];
+    struct rt *r = &zi[ch][z].r;
     unsigned m = (CHUNK - r->phase) % CHUNK + 1u;
 
     mdkit_noise_salt = r->salt;
@@ -2214,100 +2691,192 @@ static void render_ahead(int ch)
  * trigger landing before that block's start then waits for the next. */
 static void machines_ahead(void)
 {
-    int due[CHANNELS];
+    uint8_t due[CHANNELS * ZONES];
     unsigned nd = 0, next = 0, rate = 0;
 
     if (!MACHINE_AHEAD) {
         return;
     }
     for (int ch = 0; ch < CHANNELS; ch++) {
-        const struct rt *r = &rt[ch];
-        if (!r->chunked) {
-            continue;
-        }
-        rate += r->cost * r->need;
-        if (r->fifo_n + (CHUNK - r->phase) % CHUNK < r->need + 2u) {    /* next block's need may be one more */
-            unsigned j = nd++;
-            for (; j && rt[due[j - 1]].cost < r->cost; j--) {
-                due[j] = due[j - 1];
+        for (unsigned zm = zc[ch].chunked; zm; zm &= zm - 1) {
+            int z = __builtin_ctz(zm);
+            const struct rt *r = &zi[ch][z].r;
+
+            rate += r->cost * r->need;
+            if (r->fifo_n + (CHUNK - r->phase) % CHUNK < r->need + 2u) {    /* next block's need may be one more */
+                unsigned j = nd++;
+                for (; j && zi[due[j - 1] / ZONES][due[j - 1] % ZONES].r.cost < r->cost; j--) {
+                    due[j] = due[j - 1];
+                }
+                due[j] = (uint8_t)(ch * ZONES + z);
+                next += r->cost;
             }
-            due[j] = ch;
-            next += r->cost;
         }
     }
     unsigned mean = rate / CHUNK;
     for (unsigned i = 0; i < nd; i++) {
-        unsigned c = rt[due[i]].cost;
+        unsigned c = zi[due[i] / ZONES][due[i] % ZONES].r.cost;
         if (chunk_cost + c < next || chunk_cost + c <= mean) {
-            render_ahead(due[i]);
+            render_ahead(due[i] / ZONES, due[i] % ZONES);
             next -= c;
         }
     }
 }
 
-/* Renders one channel into buf (48 kHz, post-level); returns 0 if silent,
- * -1 if its machine is still being prepared (a trigger then waits). A
- * trigger starts the voice `off` frames into the block. */
-static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsigned frames)
+/* The envelope finished: a new machine, or a hush (a preset load), starts from rest. */
+static void env_rest(struct svoice *v)
 {
-    int ch = preset_param_channel(out_ch);
+    v->env = 0.0f;
+    v->stage = ENV_RELEASE;
+}
+
+/* A machine's envelope level as VF_ENV_IN voices take it (Q31). */
+static int32_t env_q31(float e)
+{
+    return e >= 1.0f ? INT32_MAX : (int32_t)(e * 2147483648.0f);
+}
+
+/* The level a trigger leaves an instance's envelope at (machine_env's restart). */
+static float env_after_trigger(const struct svoice *v, const struct sampler_cfg *s, float at_k, int was_on, int hand)
+{
+    if (hand) {
+        return !was_on ? 0.0f : v->stage == ENV_ATTACK && !(uint32_t)((float)s->attack * at_k) ? 1.0f : v->env;
+    }
+    if (!(uint32_t)((float)s->attack * at_k)) {
+        return 1.0f;
+    }
+    return s->attack_from_current && was_on ? v->env : 0.0f;
+}
+
+/* Which of the machine zones in cand are sounding on out_ch (bit per zone). */
+static uint8_t machines_on(int out_ch, uint8_t cand)
+{
+    uint8_t m = 0;
+
+    for (; cand; cand &= (uint8_t)(cand - 1)) {
+        int z = __builtin_ctz(cand);
+        const struct rt *r = &zi[out_ch][z].r;
+        m |= (uint8_t)((r->machine && !r->asleep) << z);
+    }
+    return m;
+}
+
+static void cut_inst(int out_ch, int z)
+{
+    struct rt *r = &zi[out_ch][z].r;
+
+    sleep_voice(r);
+    r->fade = 0;
+    zc[out_ch].mach &= (uint8_t)~(1u << z);
+    zc[out_ch].chunked &= (uint8_t)~(1u << z);
+}
+
+static void cut_sample(int out_ch, int inst)
+{
+    int ix = IX(out_ch, inst);
+
+    (inst >= 0 ? &zi[out_ch][inst].sv : &sv[out_ch])->on = 0;
+    if (grain_live[ix]) {
+        grain_rest(ix);
+        grain_live[ix] = 0;
+    }
+    tlock_idle(ix);
+}
+
+/* One machine zone's instance: n frames into buf, 48 kHz, post-level;
+ * returns 0 if it is asleep. trig starts the voice `off` frames into the
+ * block; inherit: it takes over a sounding envelope (AttackFromCurrent keeps
+ * it), hand: the envelope and its stage continue (CONTINUOUS). */
+static int inst_render(int out_ch, int z, int trig, unsigned off, int inherit, int hand, float *buf, unsigned frames)
+{
+    int ch = param_ch(out_ch);
     const struct channel_cfg *c = cfg_of(out_ch);
-    struct rt *r = &rt[out_ch];
-    const struct voice_desc *vd;
+    struct zinst *in = &zi[out_ch][z];
+    struct rt *r = &in->r;
+    const struct zone_cfg *zm = zsrc(out_ch, z);
+    const struct voice_desc *vd = voices[r->machine];
     const mdkit_voice *v;
     float win[MHIST + SRC_MAX + 4] __attribute__((aligned(16)));
     float *src = win + MHIST;
 
-    if (r->ready) {
-        uint8_t *old = r->state;
-        r->state = r->spare;
-        r->spare = old;
-        r->machine = r->ready_machine;
-        r->salt = r->ready_salt;
-        memset(r->applied, 0xff, sizeof(r->applied));
-        r->fifo_n = 0;
-        r->phase = 0;
-        r->ctl_ok = 0;
-        sleep_voice(r);
-        __asm__ volatile("dmb" ::: "memory");
-        r->ready = 0;
-    }
-    if (c->machine != r->machine) {
-        return -1;
-    }
-    vd = voices[r->machine];
     if (!vd) {
-        DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
-        prof_to(PS_SMP);
-        return sampler_render(out_ch, ch, c, trig, off, buf, frames);
+        return 0;
     }
     DIAG_IRQ(DT_IRQ_MACHINE, out_ch);
     prof_to(PS_MAC);
-    sv[out_ch].on = 0;
     v = vd->ops;
     mdkit_noise_salt = r->salt;
     int pitch_in = vd->flags & VF_PITCH_IN;
     if (trig || !r->ctl_ok || ctl_block(out_ch)) {
+        int right = preset.ch[out_ch].mode == MODE_STEREO;
         for (unsigned i = 0; i < vd->nparams && i < CONTROLS; i++) {
-            int val = modulated(c, ch, D_CTRL + (int)i, c->ctrl[i], 0, 127);
+            int cv = zm->ctrl[i];
+            if (right) {
+                cv = preset_offset_apply(PO_CTRL + (int)i, 1, cv, preset.ch[out_ch].ofs[PO_CTRL + i]);
+            }
+            cv_pitch = vd->params[i].tag == TAG_PITCH;
+            int val = mod_calc(&zm->mod[i], ch, D_CTRL + (int)i, cv, 0, 127);
+            cv_pitch = 0;
             if (val != r->applied[i]) {
+                engine_zvalue[out_ch][z][i] = (int16_t)val;
                 v->set_control(r->state, i, (unsigned)val);
                 r->applied[i] = (uint8_t)val;
             }
         }
-        r->ctl_cents = modulated(c, ch, D_PITCH, c->pitch, -4800, pitch_in ? MPITCH_MAX : 2400);
+        r->ctl_cents = modulated(c, ch, D_PITCH, c->pitch + zm->pitch, -4800, pitch_in ? MPITCH_MAX : 2400);
         if (pitch_in) {
             voice_set_pitch(vd, r->state, (int32_t)((int64_t)r->ctl_cents * 65536 / 1200));
         }
-        r->ctl_level = modulated(c, ch, D_LEVEL, c->level, LEVEL_MIN, LEVEL_MAX);
+        r->ctl_level = modulated(c, ch, D_LEVEL, c->level + zm->level, LEVEL_MIN, LEVEL_MAX);
         r->ctl_bits = modulated(c, ch, D_BITS, c->bits, BITS_MIN, BITS_MAX);
         r->ctl_at_k = c->s.mod[SM_ATTACK].src ? fast_exp2(smod(&c->s, SM_ATTACK, ch)) : 1.0f;
         r->ctl_rl_k = c->s.mod[SM_RELEASE].src ? fast_exp2(smod(&c->s, SM_RELEASE, ch)) : 1.0f;
         r->ctl_ok = 1;
         sctl[out_ch].ok = 0;
+        if (r->relatch && v->latch) {
+            v->latch(r->state);
+        }
+        r->relatch = 0;
+    }
+    if (r->asleep && v->idle) {
+        r->idle_acc += frames * (unsigned)VOICE_RATE;
+        unsigned blocks = r->idle_acc / (AUDIO_RATE * CHUNK);
+        if (blocks) {
+            r->idle_acc -= blocks * AUDIO_RATE * CHUNK;
+            v->idle(r->state, blocks);
+        }
+    }
+    if (vd->flags & VF_SOURCE_IN) {
+        int32_t cents[CHANNELS];
+
+        for (int i = 0; i < CHANNELS; i++) {
+            cents[i] = source_cents(i);
+        }
+        voice_set_source(vd, r->state, voice_source(vd, (unsigned)r->applied[voice_source_ctl(vd)], out_ch, cents));
+    }
+    if (vd->flags & VF_WAVES) {
+        uint32_t gen = wavelist_gen(ch);
+        const struct wave_set *ws = wavelist_set(ch);
+
+        if (ws != r->waves || gen != r->waves_gen) {
+            voice_set_waves(vd, r->state, ws);
+            r->waves = ws;
+            r->waves_gen = gen;
+        }
+        voice_set_tempo(vd, r->state, delay_bpm10());
+    }
+    int was_on = !r->asleep || inherit;
+    if (vd->flags & VF_ENV_IN) {
+        if (!was_on && !trig && r->state) {
+            float ev[AUDIO_BLOCK] __attribute__((aligned(16)));
+            int ended;
+            machine_env(&in->sv, in->src, in->delay, &c->s, 0, 0, 0, 0, r->ctl_at_k, r->ctl_rl_k, ev, frames, &ended);
+        }
+        int32_t e = env_q31(in->sv.env);
+        int32_t env_after = trig ? env_q31(env_after_trigger(&in->sv, &c->s, r->ctl_at_k, was_on, hand)) : e;
+        voice_set_env(vd, r->state, e, env_after);
     }
     int cents = r->ctl_cents;
-    int was_on = !r->asleep;
     if (trig) {
         if (!off) {
             v->trigger(r->state);
@@ -2320,9 +2889,6 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
         return 0;
     }
 
-    if (!r->state) {
-        return 0;
-    }
     int skey = pitch_in ? INT32_MIN : cents;
     if (!(r->memo & 1) || r->step_key != skey) {
         float stepf = (VOICE_RATE / AUDIO_RATE) * (pitch_in ? 1.0f : fast_exp2((float)cents * (1.0f / 1200.0f)));
@@ -2380,6 +2946,7 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
         machine_pull(r, v, src, need);
     }
     r->chunked = (uint8_t)chunked;
+    zc[out_ch].chunked = (uint8_t)(zc[out_ch].chunked | chunked << z);
     r->need = (uint8_t)need;
     peak = need ? peak_abs(src, need) * vd->gain : 0.0f;
     memcpy(win, r->hist, sizeof(r->hist));
@@ -2396,7 +2963,7 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
             float x = (float)alias_x + ak * avf[f];
             ax[f] = (int16_t)(x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : (int)(x + (x < 0 ? -0.5f : 0.5f)));
         }
-        machine_alias(out_ch, win, s0 != step ? pos : 0, r->frac, step, alias_x, alias_rt ? ax : 0, buf, frames);
+        machine_alias(in->sv.slot, win, s0 != step ? pos : 0, r->frac, step, alias_x, alias_rt ? ax : 0, buf, frames);
     } else if (s0 != step) {
         resample_pos(win + MHIST - 4, pos, buf, frames);
     } else {
@@ -2404,22 +2971,26 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
     }
     memcpy(r->hist, win + need, sizeof(r->hist));
     r->frac = end & 0xffffu;
-    machine_trim(buf, frames, vd->gain);
-    float ev[AUDIO_BLOCK] __attribute__((aligned(16)));
-    int ended, env = machine_env(out_ch, s, trig, off, was_on, r->ctl_at_k, r->ctl_rl_k, ev, frames, &ended);
-    if ((pm_srcs >> out_ch) & 1) {
-        float *m = chmod[chout_cur][out_ch];
-        for (unsigned f = 0; f < frames; f++) {
-            m[f] = env ? buf[f] * ev[f] : buf[f];
-        }
-    }
-
     if (!(r->memo & 2) || r->level_key != level) {
         r->level_val = db_gain(level);
         r->level_key = level;
         r->memo |= 2;
     }
-    float gain = r->level_val;
+    float gain = r->level_val, g0 = trig || r->gain < 0.0f ? gain : r->gain;
+    float ev[AUDIO_BLOCK] __attribute__((aligned(16)));
+    int ended, env = machine_env(&in->sv, in->src, in->delay, s, trig, off, was_on, hand, r->ctl_at_k, r->ctl_rl_k, ev,
+                                 frames, &ended);
+    if ((pm_srcs >> out_ch) & 1) {
+        float *m = chmod[chout_cur][out_ch];
+        memcpy(m, buf, frames * sizeof(float));
+        machine_trim(m, frames, vd->gain, vd->gain);
+        for (unsigned f = 0; f < frames; f++) {
+            m[f] = env ? m[f] * ev[f] : m[f];
+        }
+    }
+    /* Level drives the clipper; the envelope after it is a clean VCA. */
+    machine_trim(buf, frames, vd->gain * g0, vd->gain * gain);
+    r->gain = gain;
     if (bits < BITS_MAX) {
         if (!(r->memo & 4) || r->bits_key != bits) {
             r->bits_q = bits_levels(bits);
@@ -2434,8 +3005,6 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
             vst1q_f32(buf + f, vmulq_f32(vld1q_f32(buf + f), vld1q_f32(ev + f)));
         }
     }
-    gain_ramp(buf, frames, trig || r->gain < 0.0f ? gain : r->gain, gain);
-    r->gain = gain;
     if (r->fade) {
         float g = (float)r->fade * (1.0f / FADE_BLOCKS), dg = 1.0f / (FADE_BLOCKS * (float)frames);
         for (unsigned f = 0; f < frames; f++) {
@@ -2450,7 +3019,9 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
         return 1;
     }
 
-    if (peak < QUIET_LEVEL) {
+    /* A wave machine still waiting for its waves is silent, not finished: it must be awake when they arrive. */
+    if (peak < QUIET_LEVEL && !((vd->flags & VF_BUSY) && voice_busy(vd, r->state)) &&
+        !((vd->flags & VF_WAVES) && !r->waves)) {
         if (++r->quiet > QUIET_BLOCKS) {
             sleep_voice(r);
         }
@@ -2460,13 +3031,925 @@ static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsign
     return 1;
 }
 
+/* The zone a trigger on a channel with machine zones plays. The generator
+ * is drawn only where sv_trigger draws, never for a lone machine zone. */
+static int zone_pick(int out_ch, const struct channel_cfg *c, int pc, int n)
+{
+    const struct sampler_cfg *s = &c->s;
+    int lock = engine_zone_lock[out_ch];
+
+    if (lock && lock <= n) {
+        return lock - 1;
+    }
+    if (n == 1) {
+        return 0;
+    }
+    if (s->zones_rt == ZSEL_RANDOM || s->zones_rt == ZSEL_ADVANCE) {
+        return zone_virtual(out_ch, s, n);
+    }
+    return zone_for(s, zone_list(out_ch), pc, n, out_ch, -1);
+}
+
+#ifdef PROFILE_ZLOG
+#ifndef PROFILE_EVERY
+#define PROFILE_EVERY 375
+#endif
+void profile_zlog(const char *label, uint32_t v);
+
+static void zlog_line_at(const char *tag, int ch, int z, uint32_t block)
+{
+    profile_zlog(tag, (uint32_t)ch);
+    profile_zlog(" ", (uint32_t)z);
+    profile_zlog(" ", block);
+    profile_zlog("\n", 0xffffffffu);
+}
+
+static void zlog_line(const char *tag, int ch, int z)
+{
+    zlog_line_at(tag, ch, z, block_now);
+}
+
+/* A stolen instance's channel: the sounding mask logs on the next block too. */
+static unsigned zx_pend;
+
+static void zlog_trigger(int ch, int z)
+{
+    zlog_line("ZT ", ch, z);
+}
+
+/* The virtual voltage of a RANDOM / ADVANCE trigger, offset by 10000. */
+static void zlog_zv(int ch, int zv)
+{
+    zlog_line("ZV ", ch, zv + 10000);
+}
+
+static void zlog_pick(int ch, const struct zpick *p, int xfade)
+{
+    zlog_trigger(ch, p->a);
+    if (xfade && p->b >= 0) {
+        profile_zlog("ZB ", (uint32_t)ch);
+        profile_zlog(" ", (uint32_t)p->b);
+        profile_zlog(" ", (uint32_t)(p->t * 1000.0f + 0.5f));
+        profile_zlog("\n", 0xffffffffu);
+    }
+}
+
+static void zlog_window(void)
+{
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        if ((zx_pend >> ch) & 1) {
+            zlog_line("ZM ", ch, zc[ch].mach | zc[ch].smp);
+        }
+    }
+    zx_pend = 0;
+    if ((block_now + 1) % (PROFILE_EVERY * BLOCKS_PER_32) != 0) {
+        return;
+    }
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        unsigned m = zc[ch].mach | zc[ch].smp | (sv[ch].on ? 1u << sv[ch].zone : 0u);
+
+        profile_zlog("ZS ", (uint32_t)ch);
+        profile_zlog(" ", m);
+        profile_zlog(" ", block_now);
+        profile_zlog("\n", 0xffffffffu);
+        m = 0;
+        for (int z = 0; z < ZONES; z++) {
+            m |= (engine_status.zpeak[ch][z] > 0.001f ? 1u : 0u) << z;
+        }
+        profile_zlog("ZP ", (uint32_t)ch);
+        profile_zlog(" ", m);
+        profile_zlog(" ", zc[ch].cur);
+        profile_zlog("\n", 0xffffffffu);
+        zlog_line("ZN ", ch, engine_value[ch][D_PAN] + 1000);
+        for (int z = 0; z < ZONES; z++) {
+            if ((zc[ch].mach >> z) & 1) {
+                profile_zlog("ZC ", (uint32_t)ch);
+                profile_zlog(" ", (uint32_t)z);
+                profile_zlog(" ", (uint32_t)(zi[ch][z].r.ctl_cents + 10000));
+                profile_zlog("\n", 0xffffffffu);
+            }
+        }
+        m = 0;
+        for (int z = -1; z < ZONES; z++) {
+            const struct grain_state *g = &grain_st[IX(ch, z)];
+            unsigned live = 0;
+
+            for (unsigned k = 0; k < GRAINS; k++) {
+                live += g->grains[k].phase_step != 0;
+            }
+            m |= (live ? 1u : 0u) << (z + 1);
+        }
+        zlog_line("ZG ", ch, m);
+        m = 0;
+        for (int z = 0; z < ZONES; z++) {
+            m |= (unsigned)(((zc[ch].mach | zc[ch].smp) >> z & 1) && zi[ch][z].sv.stage == ENV_RELEASE) << z;
+        }
+        zlog_line("ZR ", ch, m);
+    }
+}
+#endif
+
+/* Adds the smoothing offset d to out[from..n), decaying as sv_smooth; returns it. */
+static inline float smooth_run(float d, float *out, unsigned from, unsigned n)
+{
+    if (d == 0.0f) {
+        return 0.0f;
+    }
+    for (unsigned f = from; f < n && d != 0.0f; f++) {
+        out[f] += d;
+        d *= SPLICE_K;
+        d = d * d < 1e-12f ? 0.0f : d;
+    }
+    return d;
+}
+
+/* Zone z, picked by a trigger or a CONTINUOUS hand-over (hand), takes over
+ * from whatever sounds: the old sources are cut and, with SpliceSmoothing,
+ * the step between the old last output and the new first frame decays as
+ * a splice does. oldm: machine instances sounding; the shared sample voice
+ * counts as old when z is a machine zone. Returns 0 if nothing sounds. */
+static int zone_take(int out_ch, int pc, const struct channel_cfg *c, int z, int hand, unsigned off, uint8_t msnd,
+                     float *buf, unsigned frames)
+{
+    struct zchan *q = &zc[out_ch];
+    struct svoice *v = &sv[out_ch];
+    int m = zsrc(out_ch, z)->machine, done;
+    uint8_t oldm = msnd & (uint8_t)(m ? ~(1u << z) : 0xffu);
+    int olds = m && v->on;
+    unsigned at = hand ? 0 : off;
+
+    if (!oldm && !olds) {
+        if (m) {
+            zi[out_ch][z].src = engine_status.trigger_src[out_ch];
+            zi[out_ch][z].delay = note_delay[out_ch];
+            zi[out_ch][z].born = block_now;
+            done = inst_render(out_ch, z, 1, at, 0, 0, buf, frames);
+        } else {
+            DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+            prof_to(PS_SMP);
+            done = sampler_render(out_ch, pc, c, 1, at, buf, frames, z, -1);
+        }
+        q->zsd = done ? smooth_run(q->zsd, buf, 0, frames) : 0.0f;
+        return done;
+    }
+    float ob[AUDIO_BLOCK + 4] __attribute__((aligned(16)));
+    float nb[AUDIO_BLOCK + 4] __attribute__((aligned(16)));
+    float oenv = olds ? v->env : 0.0f;
+    uint8_t ostage = olds ? v->stage : ENV_ATTACK;
+    int osrc = engine_status.trigger_src[out_ch], spliced = olds && !v->tail, old_ok = 0;
+    unsigned odelay = note_delay[out_ch];
+
+    for (int k = 0; k < ZONES; k++) {
+        if ((oldm >> k) & 1) {
+            oenv = zi[out_ch][k].sv.env;
+            ostage = zi[out_ch][k].sv.stage;
+            osrc = zi[out_ch][k].src;
+            odelay = zi[out_ch][k].delay;
+            spliced = 1;
+        }
+    }
+    if (at) {
+        for (int k = 0; k < ZONES; k++) {
+            if (!((oldm >> k) & 1)) {
+                continue;
+            }
+            if (inst_render(out_ch, k, 0, 0, 0, 0, old_ok ? nb : ob, frames)) {
+                for (unsigned f = 0; old_ok && f < at; f++) {
+                    ob[f] += nb[f];
+                }
+                old_ok = 1;
+            }
+        }
+        if (olds) {
+            DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+            prof_to(PS_SMP);
+            if (sampler_render(out_ch, pc, c, 0, 0, old_ok ? nb : ob, frames, -1, -1)) {
+                for (unsigned f = 0; old_ok && f < at; f++) {
+                    ob[f] += nb[f];
+                }
+                old_ok = 1;
+            }
+        }
+    }
+    float *pm = chmod[chout_cur][out_ch];
+    float pm_old[AUDIO_BLOCK] __attribute__((aligned(16)));
+    int keep_pm = at && old_ok && ((pm_srcs >> out_ch) & 1);
+
+    if (keep_pm) {
+        memcpy(pm_old, pm, sizeof(pm_old[0]) * at);
+    }
+    for (int k = 0; k < ZONES; k++) {
+        if ((oldm >> k) & 1) {
+            cut_inst(out_ch, k);
+        }
+    }
+    if (olds) {
+        cut_sample(out_ch, -1);
+    }
+    if (m) {
+        struct zinst *in = &zi[out_ch][z];
+
+        in->src = (uint8_t)(hand ? osrc : engine_status.trigger_src[out_ch]);
+        in->delay = (uint16_t)(hand ? odelay : note_delay[out_ch]);
+        in->born = block_now;
+        in->sv.env = oenv;
+        in->sv.stage = ostage;
+        done = inst_render(out_ch, z, 1, at, 1, hand, buf, frames);
+    } else {
+        q->carry = 1;
+        q->carry_hand = (uint8_t)hand;
+        q->carry_env = oenv;
+        q->carry_stage = ostage;
+        sctl[out_ch].ok = 0;
+        DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+        prof_to(PS_SMP);
+        done = sampler_render(out_ch, pc, c, 1, at, buf, frames, z, -1);
+        q->carry = 0;
+    }
+    if (!done) {
+        for (unsigned f = at; f < frames; f++) {
+            buf[f] = 0.0f;
+        }
+    }
+    if (keep_pm) {
+        memcpy(pm, pm_old, sizeof(pm_old[0]) * at);
+    }
+    if (old_ok) {
+        smooth_run(q->zsd, ob, 0, at);
+    }
+    float lastold = at ? (old_ok ? ob[at - 1] : 0.0f) : q->last;
+    q->zsd = done && spliced && c->s.splice ? lastold - buf[at] : 0.0f;
+    for (unsigned f = 0; f < at; f++) {
+        buf[f] = old_ok ? ob[f] : 0.0f;
+    }
+    q->zsd = smooth_run(q->zsd, buf, at, frames);
+    return done || old_ok;
+}
+
+/* No pick: every sounding instance (and the current zone's machine, which
+ * keeps its controls and clock running asleep) into buf, summed. */
+static int zone_sum(int out_ch, int pc, const struct channel_cfg *c, uint8_t msnd, float *buf, unsigned frames)
+{
+    struct zchan *q = &zc[out_ch];
+    int cur_m = zsrc(out_ch, q->cur)->machine, done = 0;
+    float tmp[AUDIO_BLOCK + 4] __attribute__((aligned(16)));
+
+    unsigned set = msnd;
+
+    if (cur_m && !((msnd >> q->cur) & 1) && inst_ready(out_ch, q->cur, cur_m)) {
+        set |= 1u << q->cur;
+    }
+    for (; set; set &= set - 1) {
+        int k = __builtin_ctz(set);
+
+        if (inst_render(out_ch, k, 0, 0, 0, 0, done ? tmp : buf, frames)) {
+            for (unsigned f = 0; done && f < frames; f++) {
+                buf[f] += tmp[f];
+            }
+            done = 1;
+        }
+    }
+    if (sv[out_ch].on || !cur_m) {
+        DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+        prof_to(PS_SMP);
+        if (sampler_render(out_ch, pc, c, 0, 0, done ? tmp : buf, frames, -1, -1)) {
+            for (unsigned f = 0; done && f < frames; f++) {
+                buf[f] += tmp[f];
+            }
+            done = 1;
+        }
+    }
+    return done;
+}
+
+#define PEAK_DECAY      BLOCK_DECAY(0.97f)  /* meters */
+
+static float decay_peak(float old, float now)
+{
+    old *= PEAK_DECAY;
+    return now > old ? now : old;
+}
+
+static int xfade_width(const struct sampler_cfg *s, int pc, const struct zchan *q)
+{
+    float w = (float)s->width;
+
+    if (s->mod[SM_WIDTH].src) {
+        hold_begin(s, q->hold_set ? q->hold_last : 0);
+        w += 20.0f * smod(s, SM_WIDTH, pc);
+        hold_end();
+    }
+    return w <= 0.0f ? 0 : w >= 100.0f ? 100 : (int)(w + 0.5f);
+}
+
+/* Zone Lock first; RANDOM and ADVANCE draw as on a trigger; else the zone
+ * CV (live: HOLD never touches it). cur: the sounding zone under CONTINUOUS,
+ * else -1. */
+static void zpick_get(int zch, const struct sampler_cfg *s, int pc, int n, int xfade, int cur, struct zpick *p)
+{
+    struct zctx x;
+    int lock = engine_zone_lock[zch], zone = -1, mmv = 0;
+
+    p->b = -1;
+    p->t = 0.0f;
+    if (lock && lock <= n) {
+        p->a = p->cur = lock - 1;
+        return;
+    }
+    zctx_get(&x, zch, s, n);
+    if (s->zones_rt == ZSEL_RANDOM || s->zones_rt == ZSEL_ADVANCE) {
+        zone = zone_virtual_x(&x, zch, s);
+    } else {
+        mmv = zone_mmv(s, pc);
+        x.mv = zsel_mv100(mmv);
+    }
+    if (zone >= 0) {
+        p->a = p->cur = zone;
+        return;
+    }
+    p->cur = s->zones_rt >= ZSEL_RANDOM ? zsel_zone(x.minv, n, x.mv) : zone_hyst(zch, x.minv, n, mmv, cur);
+    if (xfade) {
+        int w = xfade_width(s, pc, &zc[zch]);
+
+        zsel_pair(x.minv, n, x.lo, x.hi, x.mv, w, &p->a, &p->b, &p->t);
+        if (w <= 0) {
+            p->a = p->cur;
+        }
+    } else {
+        p->a = p->cur;
+    }
+}
+
+static uint8_t zbit(int z)
+{
+    return z >= 0 ? (uint8_t)(1u << z) : 0u;
+}
+
+/* The newest note's instance among the sounding set. */
+static int zi_newest(int out_ch, uint8_t set)
+{
+    int best = -1;
+
+    for (; set; set &= (uint8_t)(set - 1)) {
+        int z = __builtin_ctz(set);
+
+        if (best < 0 || (int32_t)(zi[out_ch][z].born - zi[out_ch][best].born) >= 0) {
+            best = z;
+        }
+    }
+    return best;
+}
+
+/* One instance for frames into buf, post-level; trig starts it at frame
+ * `at`. A sample zone's voice is its own; entering ones carry the envelope
+ * of the note they join. */
+static int minst_render(int out_ch, int pc, const struct channel_cfg *c, int z, int trig, unsigned at, int inherit,
+                        int hand, float *buf, unsigned frames)
+{
+    struct zinst *in = &zi[out_ch][z];
+    int done;
+
+    hold_begin(&c->s, in->held ? in->hold : 0);
+    if (zsrc(out_ch, z)->machine) {
+        done = inst_render(out_ch, z, trig, at, inherit, hand, buf, frames);
+    } else {
+        struct zchan *q = &zc[out_ch];
+
+        if (inherit && trig) {
+            q->carry = 1;
+            q->carry_hand = (uint8_t)hand;
+            q->carry_env = in->sv.env;
+            q->carry_stage = in->sv.stage;
+        }
+        DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+        prof_to(PS_SMP);
+        done = sampler_render(out_ch, pc, c, trig, at, buf, frames, -1, z);
+        q->carry = 0;
+    }
+    hold_end();
+    return done;
+}
+
+/* A sample instance joining a note part-way: it picks up at `from`'s
+ * position (clamped into its own range), with its envelope and stage. */
+static int sample_enter(int out_ch, int z, const struct channel_cfg *c, const struct svoice *from)
+{
+    struct svoice *v = &zi[out_ch][z].sv;
+
+    v->pos = from->pos;
+    if (!sv_zone(v, &c->s, out_ch, z, 0)) {
+        return 0;
+    }
+    v->pos = v->pos < v->start ? v->start : v->pos >= v->end ? v->end - FRAME : v->pos;
+    v->sd = 0.0f;
+    v->on = 1;
+    v->tail = 0;
+    v->env = from->env;
+    v->stage = from->stage;
+    v->looping = c->s.loop_mode != LOOP_OFF;
+    sctl[IX(out_ch, z)].ok = 0;
+    return 1;
+}
+
+/* sin(x * pi/2) on 0..1: the equal-power fade starts at a finite slope (sqrt's
+ * infinite one makes the entering zone jump in). */
+static inline float qsin(float x)
+{
+    float x2 = x * x;
+
+    return x * (1.5707963f - x2 * (0.6459640f - x2 * 0.0751677f));
+}
+
+static void mix_add(float *dst, const float *src, float g0, float g1, unsigned from, unsigned to, unsigned frames)
+{
+    unsigned f = from;
+
+    if (g0 == 1.0f && g1 == 1.0f) {
+        for (; f + 4 <= to; f += 4) {
+            vst1q_f32(dst + f, vaddq_f32(vld1q_f32(dst + f), vld1q_f32(src + f)));
+        }
+        for (; f < to; f++) {
+            dst[f] += src[f];
+        }
+        return;
+    }
+    float d = (g1 - g0) / (float)frames;
+    const float32x4_t vg0 = vdupq_n_f32(g0), vd = vdupq_n_f32(d), four = vdupq_n_f32(4.0f);
+    float32x4_t idx = { (float)(f + 1), (float)(f + 2), (float)(f + 3), (float)(f + 4) };
+
+    for (; f + 4 <= to; f += 4) {
+        float32x4_t g = vmlaq_f32(vg0, vd, idx);
+
+        vst1q_f32(dst + f, vmlaq_f32(vld1q_f32(dst + f), vld1q_f32(src + f), g));
+        idx = vaddq_f32(idx, four);
+    }
+    for (; f < to; f++) {
+        dst[f] += src[f] * (g0 + d * (float)(f + 1));
+    }
+}
+
+/* A channel with MIX XFADE or ALL: every zone's instance (sample voices and
+ * machines alike) sounds on its own envelope; the pick fires the instances,
+ * XFADE weighting the pair equal-power. */
+static int zmulti_render(int out_ch, int pc, const struct channel_cfg *c, int n, int trig, unsigned off, float *buf,
+                         unsigned frames)
+{
+    struct zchan *q = &zc[out_ch];
+    const struct sampler_cfg *s = &c->s;
+    const int xfade = s->zmix == ZX_XFADE;
+    struct zpick p = { q->pa ? q->pa - 1 : 0, q->pb - 1, q->cur, q->pt };
+    uint8_t fire = 0, doomed = 0, snd, idle = 0, upd = 0, spliced = 0, ring = 0;
+    int hand = 0, from = -1, picked = 0, done = 0;
+    unsigned at = 0;
+
+    for (unsigned m = q->mach; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        const struct rt *r = &zi[out_ch][k].r;
+
+        if (r->asleep) {
+            q->mach &= (uint8_t)~(1u << k);
+        } else if (k >= n || zsrc(out_ch, k)->machine != r->machine) {
+            cut_inst(out_ch, k);
+        }
+    }
+    for (unsigned m = q->smp; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+
+        if (k >= n || zsrc(out_ch, k)->machine || !zi[out_ch][k].sv.on) {
+            cut_sample(out_ch, k);
+            q->smp &= (uint8_t)~(1u << k);
+        }
+    }
+    if (q->cur >= n) {
+        q->cur = 0;
+    }
+    if (q->pa > n || q->pb > n) {
+        q->pa = q->pb = 0;
+        q->pt = 0.0f;
+    }
+    snd = q->mach | q->smp;
+    if (trig) {
+        uint8_t set, need = 0;
+
+        hold_take(q, pc, s);
+        if (q->want && q->want <= n) {
+            p.a = q->want - 1;
+            p.b = q->want_b - 1;
+            p.t = q->want_t;
+            p.cur = p.a;
+        } else {
+            zpick_get(out_ch, s, pc, n, xfade, -1, &p);
+        }
+        set = xfade ? (uint8_t)(zbit(p.a) | zbit(p.b)) : zbit(p.a);
+        for (unsigned m = set; m; m &= m - 1) {
+            int k = __builtin_ctz(m), mm = zsrc(out_ch, k)->machine;
+
+            need |= (uint8_t)((mm && !inst_ready(out_ch, k, mm)) << k);
+        }
+        if (need) {
+            q->want = (uint8_t)(p.a + 1);
+            q->want_b = (uint8_t)(p.b + 1);
+            q->want_t = p.t;
+            defer_hit |= (uint8_t)(1u << out_ch);
+#ifdef PROFILE_ZLOG
+            zlog_line("ZD ", out_ch, p.a);
+#endif
+        } else {
+            q->want = 0;
+            picked = 1;
+            fire = set;
+            at = off;
+            doomed = xfade ? (uint8_t)(snd & ~fire) : 0u;
+            from = (snd & fire) ? zi_newest(out_ch, snd & fire) : doomed ? zi_newest(out_ch, doomed) : -1;
+            if (xfade) {
+                q->pa = (uint8_t)(p.a + 1);
+                q->pb = (uint8_t)(p.b + 1);
+                q->pt = p.t;
+            }
+        }
+    } else if (s->zones_rt == ZSEL_CONT && snd) {
+        zpick_get(out_ch, s, pc, n, xfade, zi_newest(out_ch, snd), &p);
+        if (xfade) {
+            uint8_t want = (uint8_t)(zbit(p.a) | zbit(p.b)), ent = want & ~snd, need = 0;
+
+            for (unsigned m = ent; m; m &= m - 1) {
+                int k = __builtin_ctz(m), mm = zsrc(out_ch, k)->machine;
+
+                need |= (uint8_t)((mm && !inst_ready(out_ch, k, mm)) << k);
+            }
+            if (!need) {
+                fire = ent;
+                doomed = snd & ~want;
+                hand = 1;
+                from = (want & snd) ? zi_newest(out_ch, want & snd) : doomed ? zi_newest(out_ch, doomed) : -1;
+                q->pa = (uint8_t)(p.a + 1);
+                q->pb = (uint8_t)(p.b + 1);
+                q->pt = p.t;
+                picked = fire || doomed;
+            }
+        } else {
+            int f = zi_newest(out_ch, snd), mm = zsrc(out_ch, p.a)->machine;
+
+            if (p.a != f && !(mm && !inst_ready(out_ch, p.a, mm))) {
+                fire = zbit(p.a);
+                doomed = zbit(f);
+                hand = 1;
+                from = f;
+                picked = 1;
+                ring = (uint8_t)(snd & fire);
+#ifdef PROFILE_ZLOG
+                if (ring) {
+                    zlog_line("ZK ", out_ch, p.a);
+                }
+#endif
+            }
+        }
+    }
+    if (picked) {
+        q->cur = (uint8_t)p.cur;
+#ifdef PROFILE_ZLOG
+        zlog_pick(out_ch, &p, xfade);
+#endif
+    }
+
+    float tmp[AUDIO_BLOCK + 4] __attribute__((aligned(16)));
+    float pms[AUDIO_BLOCK] __attribute__((aligned(16)));
+    const int pm_on = (pm_srcs >> out_ch) & 1;
+    float *pm = chmod[chout_cur][out_ch], oenv = 0.0f;
+    uint8_t ostage = ENV_ATTACK;
+    const struct zinst *fi = from >= 0 ? &zi[out_ch][from] : 0;
+    const struct svoice *fsv = fi && !zsrc(out_ch, from)->machine && fi->sv.on ? &fi->sv : 0;
+    struct svoice from_copy;
+
+    if (fi) {
+        oenv = fi->sv.env;
+        ostage = fi->sv.stage;
+    }
+    if (fsv) {
+        from_copy = *fsv;
+        fsv = &from_copy;
+    }
+    const float ringd = ring && s->splice ? zi[out_ch][__builtin_ctz(ring)].tail : 0.0f;
+
+    for (unsigned m = fire; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        struct zinst *in = &zi[out_ch][k];
+
+        in->src = (uint8_t)(hand && fi ? fi->src : engine_status.trigger_src[out_ch]);
+        in->delay = (uint16_t)(hand && fi ? fi->delay : note_delay[out_ch]);
+        in->born = hand && fi ? fi->born : block_now;
+        in->held = 1;
+        memcpy(in->hold, hand && fi ? fi->hold : q->hold_last, sizeof(in->hold));
+        if (!(((snd & ~ring) >> k) & 1)) {
+            in->g = -1.0f;
+            in->sv.env = oenv;
+            in->sv.stage = ostage;
+        }
+    }
+    if (xfade && q->pa) {
+        uint8_t keep = (uint8_t)(zbit(q->pa - 1) | zbit(q->pb - 1));
+
+        for (unsigned m = keep & ~(snd | fire); m; m &= m - 1) {
+            int k = __builtin_ctz(m), mm = zsrc(out_ch, k)->machine;
+
+            idle |= (uint8_t)((mm && inst_ready(out_ch, k, mm)) << k);
+        }
+    } else if (!((snd | fire) >> q->cur & 1) && zsrc(out_ch, q->cur)->machine &&
+               inst_ready(out_ch, q->cur, zsrc(out_ch, q->cur)->machine)) {
+        idle |= zbit(q->cur);
+    }
+    for (unsigned f = 0; f < frames; f++) {
+        buf[f] = 0.0f;
+        pms[f] = 0.0f;
+    }
+    const float ga = q->pb ? qsin(1.0f - q->pt) : 1.0f, gb = q->pb ? qsin(q->pt) : 1.0f;
+
+    for (unsigned m = snd | fire | idle; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+        struct zinst *in = &zi[out_ch][k];
+        uint8_t b = zbit(k);
+        int isf = (fire & b) != 0, isd = (doomed & b) && !isf, was = ((snd & ~ring) & b) != 0;
+        int mach = zsrc(out_ch, k)->machine, enter = 0, rendered;
+        unsigned lo = 0, hi = frames;
+
+        if (isd && !at && !hand) {
+            spliced |= (mach ? 1 : !in->sv.tail) ? 1 : 0;
+            continue;
+        }
+        if (isf && hand && !mach && fsv) {
+            enter = sample_enter(out_ch, k, c, fsv);
+        }
+        if (pm_on) {
+            memset(pm, 0, sizeof(chmod[0][0]));
+        }
+        rendered = minst_render(out_ch, pc, c, k, isf && !enter, hand ? 0 : at, isf && from >= 0, hand && isf, tmp,
+                                frames);
+        if (!rendered) {
+            continue;
+        }
+        if (isd) {
+            hi = hand ? frames : at;
+        } else if (isf && !was && !hand) {
+            lo = at;
+        }
+        float g1 = !xfade || !q->pb ? 1.0f : (int)(q->pa - 1) == k ? ga : (int)(q->pb - 1) == k ? gb : 1.0f;
+        float g0 = was && in->g >= 0.0f ? in->g : g1;
+
+        if (hand) {
+            g1 = isd ? 0.0f : g1;
+            g0 = was ? g0 : 0.0f;
+        }
+
+        mix_add(buf, tmp, g0, g1, lo, hi, frames);
+        if (pm_on) {
+            for (unsigned f = lo; f < hi; f++) {
+                pms[f] += pm[f];
+            }
+        }
+        in->g = g1;
+        in->tail = tmp[frames - 1] * g1;
+        in->peak = peak_abs(tmp, frames) * (g0 > g1 ? g0 : g1) * 2.0f;
+        engine_status.zpeak[out_ch][k] = decay_peak(engine_status.zpeak[out_ch][k], in->peak);
+        zp_live[out_ch] |= b;
+        upd |= b;
+        done |= !isd || at > 0 || hand;
+        if (isd) {
+            spliced |= (mach ? 1 : !in->sv.tail) ? 1 : 0;
+        }
+    }
+    if (pm_on) {
+        memcpy(pm, pms, sizeof(pms));
+    }
+    int new_done = 0;
+
+    for (unsigned m = fire; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+
+        new_done |= zsrc(out_ch, k)->machine ? !zi[out_ch][k].r.asleep : zi[out_ch][k].sv.on;
+    }
+    for (unsigned m = doomed & ~fire; m; m &= m - 1) {
+        int k = __builtin_ctz(m);
+
+        if (zsrc(out_ch, k)->machine) {
+            cut_inst(out_ch, k);
+        } else {
+            cut_sample(out_ch, k);
+        }
+    }
+    done = done != 0;
+    if (picked && !hand && doomed) {
+        float lastold;
+
+        smooth_run(q->zsd, buf, 0, at);
+        lastold = at ? buf[at - 1] : q->last;
+        q->zsd = done && new_done && spliced && s->splice ? lastold - buf[at] : 0.0f;
+        q->zsd = smooth_run(q->zsd, buf, at, frames);
+    } else {
+        q->zsd += ringd;
+        q->zsd = done ? smooth_run(q->zsd, buf, 0, frames) : 0.0f;
+    }
+    if (done) {
+        q->last = buf[frames - 1];
+    }
+    uint8_t mfire = 0;
+
+    for (unsigned m = fire; m; m &= m - 1) {
+        mfire |= (uint8_t)(zsrc(out_ch, __builtin_ctz(m))->machine ? m & -m : 0);
+    }
+    q->mach = machines_on(out_ch, (uint8_t)((q->mach | mfire) & ~doomed));
+    uint8_t was_smp = (uint8_t)(q->smp | fire);
+
+    q->smp = 0;
+    for (int k = 0; k < ZONES; k++) {
+        if (zsrc(out_ch, k)->machine) {
+            continue;
+        }
+        if (zi[out_ch][k].sv.on) {
+            q->smp |= (uint8_t)(1u << k);
+        } else if ((was_smp >> k) & 1) {
+            cut_sample(out_ch, k);
+        }
+    }
+    q->upd = upd;
+    engine_status.zone[out_ch] = q->cur;
+    return done;
+}
+
+/* A channel with machine zones: the pick, the take-over of the sounding
+ * source by the picked zone's, then each sounding instance summed. */
+static int zchannel_render(int out_ch, int pc, const struct channel_cfg *c, int n, int trig, unsigned off, float *buf,
+                           unsigned frames)
+{
+    struct zchan *q = &zc[out_ch];
+    const struct sampler_cfg *s = &c->s;
+    int z = -1, hand = 0, done;
+
+    for (unsigned mm = q->mach; mm; mm &= mm - 1) {
+        int k = __builtin_ctz(mm);
+        const struct rt *r = &zi[out_ch][k].r;
+
+        if (r->asleep) {
+            q->mach &= (uint8_t)~(1u << k);
+        } else if (k >= n || zsrc(out_ch, k)->machine != r->machine) {
+            cut_inst(out_ch, k);
+        }
+    }
+    if (q->cur >= n) {
+        q->cur = 0;
+    }
+    int cur_m = zsrc(out_ch, q->cur)->machine;
+    uint8_t msnd = q->mach;
+
+    if (trig) {
+        z = q->want && q->want <= n ? q->want - 1 : zone_pick(out_ch, c, pc, n);
+    } else if (s->zones_rt == ZSEL_CONT && (sv[out_ch].on || msnd)) {
+        int zn = zone_for(s, zone_list(out_ch), pc, n, out_ch, q->cur);
+
+        if (zn != q->cur && (cur_m || zsrc(out_ch, zn)->machine)) {
+            z = zn;
+            hand = 1;
+        }
+    }
+    int m = z >= 0 ? zsrc(out_ch, z)->machine : 0;
+    if (m && !inst_ready(out_ch, z, m)) {
+        if (trig) {
+            q->want = (uint8_t)(z + 1);
+            defer_hit |= (uint8_t)(1u << out_ch);
+#ifdef PROFILE_ZLOG
+            zlog_line("ZD ", out_ch, z);
+#endif
+        }
+        z = -1;
+    }
+    if (z >= 0) {
+        q->want = 0;
+        q->cur = (uint8_t)z;
+        engine_status.zone[out_ch] = (uint8_t)z;
+#ifdef PROFILE_ZLOG
+        zlog_trigger(out_ch, z);
+#endif
+        done = zone_take(out_ch, pc, c, z, hand, off, msnd, buf, frames);
+    } else {
+        done = zone_sum(out_ch, pc, c, msnd, buf, frames);
+        q->zsd = done ? smooth_run(q->zsd, buf, 0, frames) : 0.0f;
+    }
+    if (done) {
+        q->last = buf[frames - 1];
+    }
+    if (cur_m || z >= 0) {
+        engine_status.zone[out_ch] = q->cur;
+    }
+    q->mach = machines_on(out_ch, (uint8_t)(q->mach | (z >= 0 && m ? 1u << z : 0u)));
+    if (sv[out_ch].on && !q->mach) {
+        q->cur = sv[out_ch].zone;
+    }
+    return done;
+}
+
+/* Renders one channel into buf (48 kHz, post-level); returns 0 if silent. A
+ * trigger starts the voice `off` frames into the block; one that waits for
+ * its machine to be prepared sets its bit in defer_hit. */
+static int channel_render_zones(int out_ch, int trig, unsigned off, float *buf, unsigned frames);
+
+static int channel_render(int out_ch, int trig, unsigned off, float *buf, unsigned frames)
+{
+    const uint8_t was = engine_status.zone[out_ch];
+
+    fx_zone_frame[out_ch] = FX_ZONE_NONE;
+    int r = channel_render_zones(out_ch, trig, off, buf, frames);
+
+    if (engine_status.zone[out_ch] != was) {
+        fx_zone_frame[out_ch] = (uint8_t)(trig && off < frames ? off : 0);
+    }
+    return r;
+}
+
+static int channel_render_zones(int out_ch, int trig, unsigned off, float *buf, unsigned frames)
+{
+    int pc = param_ch(out_ch);
+    const struct channel_cfg *c = cfg_of(out_ch);
+    struct zchan *q = &zc[out_ch];
+
+    if (q->ready) {
+        inst_swap(out_ch);
+    }
+    int n = zone_count(out_ch);
+
+    if (c->s.zones_rt >= ZSEL_RANDOM && n) {
+        engine_status.zone_volts[out_ch] = q->zv_set ? q->zv : (int16_t)zone_first_volts(out_ch, &c->s, n);
+    } else if (c->s.zones_cv) {
+        float zv = cv_live(c->s.zones_cv, pc) * 100.0f;
+
+        engine_status.zone_volts[out_ch] = (int16_t)(zv + (zv < 0.0f ? -0.5f : 0.5f));
+    } else {
+        engine_status.zone_volts[out_ch] = 0;
+    }
+    int multi = c->s.zmix != ZX_ONE && n > 1, r;
+
+    if (out_ch == pc) {
+        const int on = (ta_hold_on >> pc) & 1;
+
+        if (c->s.hold == ZH_ALL) {
+            if (q->hold_set && !on) {
+                fx_hold(pc, q->hold_last);
+            }
+        } else if (on) {
+            fx_hold_release(pc);
+        }
+    }
+
+    if (multi != q->multi) {
+        if (multi) {
+            cut_sample(out_ch, -1);
+        } else {
+            for (int z = 0; z < ZONES; z++) {
+                cut_sample(out_ch, z);
+            }
+            q->smp = 0;
+        }
+        q->multi = (uint8_t)multi;
+    }
+    if (multi) {
+        r = zmulti_render(out_ch, pc, c, n, trig, off, buf, frames);
+        zc[out_ch].zsd = zc[out_ch].zsd;
+        return r;
+    }
+    if (trig && c->s.hold != ZH_NONE) {
+        hold_take(q, pc, &c->s);
+    }
+    hold_begin(&c->s, q->hold_set ? q->hold_last : 0);
+    if (n && (mach_mask >> out_ch) & 1) {
+        r = zchannel_render(out_ch, pc, c, n, trig, off, buf, frames);
+        hold_end();
+        return r;
+    }
+    for (unsigned mm = q->mach; mm; mm &= mm - 1) {
+        cut_inst(out_ch, __builtin_ctz(mm));
+    }
+    q->zsd = 0.0f;
+    DIAG_IRQ(DT_IRQ_SAMPLER, out_ch);
+    prof_to(PS_SMP);
+    r = sampler_render(out_ch, pc, c, trig, off, buf, frames, -1, -1);
+    hold_end();
+    q->cur = sv[out_ch].zone;
+#ifdef PROFILE_ZLOG
+    static uint8_t zl_last[CHANNELS];
+
+    if (sv[out_ch].on && (trig || sv[out_ch].zone != zl_last[out_ch])) {
+        zl_last[out_ch] = sv[out_ch].zone;
+        zlog_trigger(out_ch, sv[out_ch].zone);
+    }
+#endif
+    return r;
+}
+
 /* Mix level after MixMod; sample channels stop at stock's +6 dB
  * (measured). Fader mode (stock, measured): the CV is biased down 5 V, so
  * 0 V is -50 dB at 1.00 and +5 V the set level. */
 static int mix_level(const struct channel_cfg *c, int ch)
 {
     const struct mod *m = &c->mod[D_MIX];
-    int hi = c->machine ? LEVEL_MAX : SLEVEL_MAX;
+    int hi = (mach_mask >> ch) & 1 ? LEVEL_MAX : SLEVEL_MAX;
 
     if (c->s.mixmod_fader && m->src != CV_OFF) {
         float dv = (engine_cv(m->src, ch) - 5.0f) * per_volt(D_MIX) * (float)m->amt * 0.01f;
@@ -2498,7 +3981,7 @@ static int xfade_gains(int ch, float *g, unsigned frames)
         }
     }
     int in = preset.xfade_cv[grp - 1];
-    const float *v = in ? cv_frames(in - 1) : 0;
+    const float *v = in ? cv_hold && cv_hold_all ? hold_frames(CV_ABS + in - 1, 0) : cv_frames(in - 1) : 0;
     float w = (float)preset.xfade_width[grp - 1] * 0.01f, iw = 1.0f / w;
     float hi = 5.0f - XF_SPAN * (float)k / (float)n, lo = 5.0f - XF_SPAN * (float)(k + 1) / (float)n;
     const float32x4_t zero = vdupq_n_f32(0.0f), one = vdupq_n_f32(1.0f), two = vdupq_n_f32(2.0f);
@@ -2518,10 +4001,10 @@ static int xfade_gains(int ch, float *g, unsigned frames)
 /* Channel ch's phase mod source channel, or -1 (none, or itself). */
 static int pm_dep(int ch)
 {
-    const struct channel_cfg *c = &preset.ch[preset_param_channel(ch)];
+    const struct channel_cfg *c = &preset.ch[param_ch(ch)];
     int src = c->s.pm_source;
 
-    if (c->machine || src >= CHANNELS || src == ch || (!c->s.pm_index && !c->s.mod[SM_PMINDEX].src)) {
+    if (src >= CHANNELS || src == ch || (!c->s.pm_index && !c->s.mod[SM_PMINDEX].src) || !has_sample_zone(&c->s)) {
         return -1;
     }
     return src;
@@ -2564,12 +4047,48 @@ static void render_order(int *order)
     }
 }
 
-#define PEAK_DECAY      BLOCK_DECAY(0.97f)  /* meters */
-
-static float decay_peak(float old, float now)
+/* Per zone meters: the current zone takes the channel's peak (MIX ONE). */
+static void zone_peaks(int ch, float peak)
 {
-    old *= PEAK_DECAY;
-    return now > old ? now : old;
+    unsigned live = zp_live[ch];
+    int cur = zc[ch].cur;
+
+    if (!live && peak < 0.0f) {
+        return;
+    }
+    if (zc[ch].multi && peak >= 0.0f) {
+        for (unsigned m = live & ~zc[ch].upd; m; m &= m - 1) {
+            int z = __builtin_ctz(m);
+            float p = engine_status.zpeak[ch][z] * PEAK_DECAY;
+
+            if (p < 1e-6f) {
+                p = 0.0f;
+                live &= ~(1u << z);
+            }
+            engine_status.zpeak[ch][z] = p;
+        }
+        zc[ch].upd = 0;
+        zp_live[ch] = (uint8_t)live;
+        return;
+    }
+    if (peak >= 0.0f) {
+        float p = engine_status.zpeak[ch][cur];
+
+        engine_status.zpeak[ch][cur] = decay_peak(p, peak);
+        zi[ch][cur].peak = engine_status.zpeak[ch][cur];
+        live |= 1u << cur;
+    }
+    for (unsigned m = live & ~(peak >= 0.0f ? 1u << cur : 0u); m; m &= m - 1) {
+        int z = __builtin_ctz(m);
+        float p = engine_status.zpeak[ch][z] * PEAK_DECAY;
+
+        if (p < 1e-6f) {
+            p = 0.0f;
+            live &= ~(1u << z);
+        }
+        engine_status.zpeak[ch][z] = p;
+    }
+    zp_live[ch] = (uint8_t)live;
 }
 
 #ifdef TEST_FAULT
@@ -2648,7 +4167,7 @@ static unsigned start_delay_frames(int ch)
     int t = c->s.start_delay;
 
     if (m->src != CV_OFF) {
-        float dv = engine_cv(m->src, preset_param_channel(ch)) * 1000.0f * (float)m->amt * 0.01f;
+        float dv = engine_cv(m->src, param_ch(ch)) * 1000.0f * (float)m->amt * 0.01f;
         t = clampi(t + (int)(dv + (dv < 0 ? -0.5f : 0.5f)), 0, SDELAY_MAX);
     }
     return ((unsigned)t * (AUDIO_RATE / 1000u) + 5u) / 10u;
@@ -2733,19 +4252,113 @@ static void mix_effects(float *ml, float *mr, unsigned flags, unsigned frames)
 static void stop_voices(void)
 {
     for (int ch = 0; ch < CHANNELS; ch++) {
-        sleep_voice(&rt[ch]);
-        rt[ch].fade = 0;
+        for (int z = 0; z < ZONES; z++) {
+            sleep_voice(&zi[ch][z].r);
+            zi[ch][z].r.fade = 0;
+        }
+        zc[ch].mach = 0;
+        zc[ch].want = 0;
+        zc[ch].zsd = zc[ch].last = 0.0f;
         sv[ch].on = 0;
+        for (int z = 0; z < ZONES; z++) {
+            zi[ch][z].sv.on = 0;
+            env_rest(&zi[ch][z].sv);
+            grain_rest(IX(ch, z));
+            tlock_idle(IX(ch, z));
+        }
+        zc[ch].smp = 0;
+        env_rest(&sv[ch]);
         grain_rest(ch);
         tlock_idle(ch);
         sdq[ch].n = 0;
     }
-    grain_live = 0;
+    memset(grain_live, 0, sizeof(grain_live));
+}
+
+/* A Stereo/Right channel's master (ch) has it as its right side. */
+static int pair_right(int ch)
+{
+    return ch + 1 < CHANNELS && preset.ch[ch + 1].mode == MODE_STEREO && zc[ch + 1].multi ? ch + 1 : -1;
+}
+
+static void steal_inst(int ch, int z)
+{
+    struct zinst *in = &zi[ch][z];
+
+    steal_tail[ch] += in->tail;
+    in->tail = 0.0f;
+    cut_inst(ch, z);
+    cut_sample(ch, z);
+    zc[ch].smp &= (uint8_t)~(1u << z);
+}
+
+/* Stops one note-older zone of a multi channel (the guard): its instances
+ * (a Stereo/Right pair's two sides) render no more, and each side's last
+ * output ramps to 0 over the next block. Returns the instances stopped. */
+static int steal_one(void)
+{
+    struct steal_inst in[CHANNELS * ZONES * 2];
+    struct steal_cand cand[CHANNELS * ZONES];
+    int ni = 0;
+
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        const struct zchan *q = &zc[ch];
+        const int rc = pair_right(ch);
+        const uint8_t sm = (uint8_t)(q->mach | q->smp), sr = rc >= 0 ? (uint8_t)(zc[rc].mach | zc[rc].smp) : 0u;
+
+        if (!q->multi || preset.ch[ch].mode == MODE_STEREO) {
+            continue;
+        }
+        for (int side = 0; side < 2; side++) {
+            const int c = side ? rc : ch;
+
+            for (unsigned m = side ? sr : sm; m; m &= m - 1) {
+                int z = __builtin_ctz(m);
+                const struct zinst *zz = &zi[c][z];
+
+                in[ni++] = (struct steal_inst){
+                    (int8_t)ch, (int8_t)z, (uint8_t)side,
+                    (uint8_t)(zz->sv.stage == ENV_RELEASE || (!zsrc(c, z)->machine && zz->sv.tail)),
+                    (uint8_t)(zz->r.fade != 0), zz->born, zz->peak
+                };
+            }
+        }
+    }
+    int n = zsel_cands(in, ni, cand);
+    int k = zsel_steal(cand, n);
+
+    if (k < 0) {
+        return 0;
+    }
+    const int ch = cand[k].ch, z = cand[k].z, rc = pair_right(ch);
+    int got = 0;
+
+    for (int side = 0; side < 2; side++) {
+        const int c = side ? rc : ch;
+
+        if (c < 0 || !(((zc[c].mach | zc[c].smp) >> z) & 1)) {
+            continue;
+        }
+#ifdef PROFILE_ZLOG
+        zlog_line_at("ZM ", c, zc[c].mach | zc[c].smp, block_now - 1u);
+        zlog_line_at("ZX ", c, z, block_now - 1u);
+        zx_pend |= 1u << c;
+#endif
+        steal_inst(c, z);
+        engine_status.stolen++;
+        got++;
+    }
+    return got;
 }
 
 static void hush_done(void)
 {
     stop_voices();
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        zc[ch].zv_set = 0;
+        zc[ch].hold_set = 0;
+        fx_hold_release(ch);
+    }
     memset(fx_tail, 0, sizeof(fx_tail));
     mix_live = 0;
     hush_fade = 0;
@@ -2774,6 +4387,19 @@ void engine_hush(void)
             }
             __asm__ volatile("msr cpsr_c, %0" :: "r"(f) : "memory");
         }
+    }
+}
+
+void engine_relatch(void)
+{
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        for (int z = 0; z < ZONES; z++) {
+            zi[ch][z].r.relatch = 1;
+            zi[ch][z].r.ctl_ok = 0;
+        }
+        zc[ch].zv_set = 0;
+        zc[ch].hold_set = 0;
+        fx_hold_release(ch);
     }
 }
 
@@ -2837,6 +4463,9 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     panel_sample();
     prof_to(PS_RCV);
     cv_poll();
+#ifdef PROFILE_CVWAVE
+    cvwave();
+#endif
     preset_cv_scan();
     prof_to(PS_RGT);
     DIAG_IRQ(DT_IRQ_TRIGGERS, 0);
@@ -2844,6 +4473,29 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     uint8_t off[CHANNELS] = { 0 }, tsrc[CHANNELS] = { 0 };
     unsigned salt0 = mdkit_noise_salt;
     pair_effective();
+    {
+        int8_t master[CHANNELS];
+        uint8_t listens = 0, ui = 0;
+
+        for (int ch = 0; ch < CHANNELS; ch++) {
+            master[ch] = preset.ch[ch].mode == MODE_STEREO ? (int8_t)preset_param_channel(ch) : -1;
+            listens |= (uint8_t)(is_master(ch) << ch);
+            if (master[ch] >= 0) {
+                if (ui_trig[ch]) {
+                    ui_trig[ch] = 0;
+                    ui |= (uint8_t)(1u << ch);
+                }
+                if (latch_req[ch]) {
+                    latch_req[ch] = 0;
+                    latch_req[master[ch]] = 1;
+                }
+            }
+        }
+        zsel_right_merge(master, CHANNELS, listens, &rising, rise_at, gate_held, &ui);
+        for (int ch = 0; ch < CHANNELS; ch++) {
+            ui_trig[ch] |= (ui >> ch) & 1;
+        }
+    }
     for (int ch = 0; ch < CHANNELS; ch++) {
         uint8_t group = 0, src = 0, b = (uint8_t)(1u << ch);
         unsigned at = 0;
@@ -2867,8 +4519,12 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
             if (latched & b) {
                 latched &= (uint8_t)~b;
                 for (int c = 0; c < CHANNELS; c++) {
-                    if (engine_status.trigger_src[c] == TRIG_SRC_LATCH + ch && !rt[c].asleep) {
-                        rt[c].fade = FADE_BLOCKS;
+                    for (int z = 0; z < ZONES; z++) {
+                        struct zinst *in = &zi[c][z];
+
+                        if (in->src == TRIG_SRC_LATCH + ch && in->r.machine && !in->r.asleep) {
+                            in->r.fade = FADE_BLOCKS;
+                        }
                     }
                 }
             } else {
@@ -2903,13 +4559,21 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
         deferred = 0;
         for (int c = 0; c < CHANNELS; c++) {
             sdq[c].n = 0;
+            zc[c].want = 0;
         }
     }
     engine_status.latched = latched;
     {
         struct held_hist *h = &held_hist[block_now % HELD_BLOCKS];
         memcpy(h->gate, gate_held, sizeof(h->gate));
-        h->buttons = (uint8_t)(engine_buttons | engine_virtual_buttons);
+        uint8_t btn = (uint8_t)(engine_buttons | engine_virtual_buttons), merged = btn;
+
+        for (int r = 0; r < CHANNELS; r++) {
+            if (preset.ch[r].mode == MODE_STEREO && ((btn >> r) & 1)) {
+                merged |= (uint8_t)(1u << preset_param_channel(r));
+            }
+        }
+        h->buttons = merged;
         h->latched = latched;
     }
     fire = start_delays(fire, off, tsrc, frames);
@@ -2937,7 +4601,9 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
         memset(mix, 0, sizeof(mix[0]) * frames);
         for (int ch = 0; ch < CHANNELS; ch++) {
             engine_status.peak[ch] *= PEAK_DECAY;
+            zone_peaks(ch, -1.0f);
         }
+        engine_status.voices = 0;
         overload_run = 0;
         frame_now += frames;
         block_now++;
@@ -2951,8 +4617,11 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     sample_in = in;
     chout_cur ^= 1u;
     chout_done = 0;
-    grain_right_ok = 0;
-    tl_right_ok = 0;
+    if (right_ok_set) {
+        memset(grain_right_ok, 0, sizeof(grain_right_ok));
+        memset(tl_right_ok, 0, sizeof(tl_right_ok));
+        right_ok_set = 0;
+    }
     prof_to(PS_TL);
     tlock_block(frames, in);
     prof_to(PS_REST);
@@ -2961,6 +4630,10 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     unsigned mixfx = fx_mix_busy(frames, &comp_lanes);
     if (mixfx & FXM_EFFECTS) {
         memset(sends, 0, sizeof(sends));
+    }
+    mach_mask = 0;
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        mach_mask |= (uint8_t)(has_machine_zone(ch) << ch);
     }
     for (int i = 0; i < CHANNELS; i++) {
         int ch = order[i];
@@ -2971,18 +4644,34 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
             memset(chmod[chout_cur][ch], 0, sizeof(chmod[0][0]));
         }
 
-        vslot = preset_param_channel(ch) != ch ? ch : -1;
-        rt[ch].chunked = 0;
+        vslot = param_ch(ch) != ch ? ch : -1;
+        zc[ch].chunked = 0;
+        defer_hit &= (uint8_t)~b;
         ok = channel_render(ch, trig, off[ch], buf, frames);
         vslot = -1;
         if (trig) {
-            if (ok < 0 && ++defer_age[ch] < DEFER_BLOCKS) {
+            if (((defer_hit >> ch) & 1) && ++defer_age[ch] < DEFER_BLOCKS) {
                 deferred |= b;
             } else {
                 deferred &= (uint8_t)~b;
                 defer_age[ch] = 0;
+                zc[ch].want = 0;
                 engine_status.triggers[ch]++;
             }
+        }
+        if (steal_tail[ch] != 0.0f) {
+            if (ok <= 0) {
+                memset(buf, 0, sizeof(float) * frames);
+            }
+            const float d = steal_tail[ch] / (float)frames;
+            float r = steal_tail[ch];
+
+            for (unsigned f = 0; f < frames; f++) {
+                r -= d;
+                buf[f] += r;
+            }
+            steal_tail[ch] = 0.0f;
+            ok = 1;
         }
         chout_done |= b;
         if (ok <= 0) {
@@ -2996,7 +4685,16 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
         }
         {
             float xg[AUDIO_BLOCK] __attribute__((aligned(16)));
-            if (xfade_gains(preset_param_channel(ch), xg, frames)) {
+            const int held = cfg_of(ch)->s.hold != ZH_NONE;
+
+            if (held) {
+                hold_begin(&cfg_of(ch)->s, zc[ch].hold_set ? zc[ch].hold_last : 0);
+            }
+            int xf = xfade_gains(param_ch(ch), xg, frames);
+            if (held) {
+                hold_end();
+            }
+            if (xf) {
                 for (unsigned f = 0; f < frames; f += 4) {
                     vst1q_f32(buf + f, vmulq_f32(vld1q_f32(buf + f), vld1q_f32(xg + f)));
                 }
@@ -3049,11 +4747,17 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
                 scope_capture(buf, frames);
             }
             engine_status.peak[ch] *= PEAK_DECAY;
+            zone_peaks(ch, -1.0f);
             continue;
         }
         int was_live = (mix_live >> ch) & 1;
         float gl = mix_gl[ch], gr = mix_gr[ch], mg = mix_g[ch];
         if (!was_live || ((fire >> ch) & 1) || ctl_block(ch)) {
+            const int held = c->s.hold != ZH_NONE;
+
+            if (held) {
+                hold_begin(&c->s, zc[ch].hold_set ? zc[ch].hold_last : 0);
+            }
             /* A stereo pair (stock, measured): the first channel hard left, the
              * Stereo/Right one hard right, Pan ignored. */
             int pan = preset.ch[ch].mode == MODE_STEREO ? 100 :
@@ -3069,6 +4773,9 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
                 mix_val[ch] = fast_exp2((float)mixdb * (0.1f / 6.0205999f));
                 mix_key[ch] = mixdb;
                 mix_memo |= (uint8_t)(1u << ch);
+            }
+            if (held) {
+                hold_end();
             }
             mg = c->mix_on && mixdb > MIX_MIN ? mix_val[ch] : 0.0f;
             gl *= mg;
@@ -3102,6 +4809,7 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
         float32x2_t ph = vpmax_f32(vget_low_f32(pk), vget_high_f32(pk));
         peak = vget_lane_f32(vpmax_f32(ph, ph), 0);
         engine_status.peak[ch] = decay_peak(engine_status.peak[ch], peak * 2.0f);
+        zone_peaks(ch, peak * 2.0f);
         if (ch == engine_scope_ch) {
             scope_capture(buf, frames);
         }
@@ -3133,6 +4841,9 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     engine_status.in_peak[0] = decay_peak(engine_status.in_peak[0], il);
     engine_status.in_peak[1] = decay_peak(engine_status.in_peak[1], ir);
     engine_status.awake = awake;
+#ifdef PROFILE_ZLOG
+    zlog_window();
+#endif
     frame_now += frames;
     block_now++;
     prof_to(PS_REST);
@@ -3157,6 +4868,21 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     if (us > engine_status.render_us_max) {
         engine_status.render_us_max = us;
     }
+    unsigned voices = 0;
+
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        const struct zchan *q = &zc[ch];
+
+        voices += (unsigned)__builtin_popcount(q->multi ? q->mach | q->smp : q->mach) + (!q->multi && sv[ch].on);
+    }
+    engine_status.voices = (uint8_t)voices;
+    if (voices > engine_status.voices_max) {
+        engine_status.voices_max = (uint8_t)voices;
+    }
+#ifdef TEST_GUARD_US
+    us = TEST_GUARD_US * voices;
+#endif
+    int over = us > OVERLOAD_US;
     /* Sustained overload starves the main loop (and the UI): silence
      * everything until the next trigger rather than lock up. */
 #ifdef TEST_OVERLOAD
@@ -3169,15 +4895,43 @@ void engine_render(int32_t out[][AUDIO_OUTPUTS], int32_t mix[][2],
     }
     if (first && forced < OVERLOAD_BLOCKS && time_us() - first > TEST_OVERLOAD * 1000000u) {
         forced++;
-        us = OVERLOAD_US + 1u;
+        over = 1;
     }
 #endif
-    if (us > OVERLOAD_US) {
+#ifdef TEST_STEAL
+    /* EXTRA=-DTEST_STEAL=b: STEAL_SPANS spans over budget, b blocks after
+     * channel 1's first trigger. */
+    static unsigned forced_steal;
+    static uint32_t first_steal;
+
+    if (!first_steal && engine_status.triggers[0]) {
+        first_steal = block_now + 1u;
+    }
+    if (first_steal && forced_steal < STEAL_SPANS && block_now + 1u - first_steal >= TEST_STEAL) {
+        forced_steal++;
+        over = 1;
+    }
+#endif
+    if (over) {
         if (++overload_run >= OVERLOAD_BLOCKS) {
             stop_voices();
             overload_hold = OVERLOAD_HOLD;
             engine_status.overloads++;
             overload_run = 0;
+        } else if (overload_run >= STEAL_SPANS) {
+            int need = 1;
+
+            if (us > OVERLOAD_US && voices) {
+                need = (int)(((uint64_t)(us - OVERLOAD_US) * voices + us - 1u) / us);
+            }
+            while (need > 0) {
+                int got = steal_one();
+
+                if (!got) {
+                    break;
+                }
+                need -= got;
+            }
         }
     } else {
         overload_run = 0;

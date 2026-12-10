@@ -10,6 +10,8 @@
 #include <string.h>
 
 enum { SEC_PRESET = 0, SEC_CHAN = 1, SEC_ZONE = 16, SEC_EXTRAS = 255 };
+/* A `Waves :` line wraps here. */
+#define WAVES_LINE_MAX 200
 enum { L_BLANK, L_KV, L_SECTION, L_OTHER };
 enum { W_PRESET, W_CHAN, W_ZONE, W_IGNORE };
 enum { S_PRESET, S_CHANNEL, S_ZONE };
@@ -375,17 +377,17 @@ static void blank_channel(struct channel_cfg *c, int machine)
     const struct voice_desc *v = voices[machine];
 
     memset(c, 0, sizeof(*c));
-    c->machine = (uint8_t)machine;
     c->mix_on = 1;
     c->bits = BITS_MAX;
-    for (int d = 0; d < D_COUNT; d++) {
+    for (int d = 0; d < D_CTRL; d++) {
         c->mod[d].amt = AMT_DEFAULT(d);
     }
     sampler_defaults(&c->s);
     channel_fx_defaults(c);
     c->s.play_mode = PLAY_DEFAULT(machine);
-    for (unsigned i = 0; i < CONTROLS; i++) {
-        c->ctrl[i] = v && i < v->nparams ? (uint8_t)v->params[i].def : 64;
+    if (v) {
+        c->s.zone[0].minv = -500;
+        preset_zone_set_source(&c->s.zone[0], machine);
     }
 }
 
@@ -431,7 +433,7 @@ static int route_dest(const char *key, size_t n)
 static const char *const smod_key[SM_COUNT] = {
     "LinFM", "ExpFM", "PhaseCV", "PMIndexMod", "AliasingMod", "LinAM", "ExpAM",
     "AttackMod", "ReleaseMod", "SampleStartMod", "SampleEndMod", "LoopStartMod", "LoopLengthMod",
-    "MStartDelayMod",
+    "MStartDelayMod", "MZoneWidthMod",
 };
 
 /* A Stereo/Right channel's offsets (struct channel_cfg ofs), our keys. */
@@ -460,6 +462,75 @@ static const struct ofs_key {
 #define OFS_KEYS (sizeof(ofs_keys) / sizeof(ofs_keys[0]))
 _Static_assert(OFS_KEYS == PO_COUNT, "an ofs key per offset");
 
+/* MRightControl<n> is a control's slot, in the order of the voice's list. A channel carrying
+ * MRightLayout has them in this build's order; one without is read as 2026.4.0 wrote it.
+ * Voices whose list has changed since, in that release's order (a control gone or moved is
+ * found by name; a new one starts at 0). */
+static const struct legacy_voice {
+    const char *name;
+    const char *ctl[CONTROLS];
+} legacy_layout[] = {
+    { "PI-BD", { "PTCH", "DEC", "HARD", "HAMR", "TENS", "DAMP" } },
+};
+#define LEGACY_VOICES (sizeof(legacy_layout) / sizeof(legacy_layout[0]))
+
+static const struct legacy_voice *legacy_of(const struct voice_desc *v)
+{
+    for (unsigned i = 0; v && i < LEGACY_VOICES; i++) {
+        if (ieq(v->name, slen(v->name), legacy_layout[i].name)) {
+            return &legacy_layout[i];
+        }
+    }
+    return 0;
+}
+
+static int voice_ctl(const struct voice_desc *v, const char *name)
+{
+    for (unsigned i = 0; i < v->nparams && i < CONTROLS; i++) {
+        if (ieq(v->params[i].name, slen(v->params[i].name), name)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void legacy_offsets(struct channel_cfg *c, const struct voice_desc *v)
+{
+    const struct legacy_voice *lv = legacy_of(v);
+    int16_t old[CONTROLS];
+
+    if (!lv) {
+        return;
+    }
+    for (unsigned j = 0; j < CONTROLS; j++) {
+        old[j] = c->ofs[PO_CTRL + j];
+        c->ofs[PO_CTRL + j] = 0;
+    }
+    for (unsigned j = 0; j < CONTROLS && lv->ctl[j]; j++) {
+        int i = voice_ctl(v, lv->ctl[j]);
+
+        if (i >= 0) {
+            c->ofs[PO_CTRL + i] = old[j];
+        }
+    }
+}
+
+/* Machine<ctl> or Machine<ctl>Mod of a control that 2026.4.0's voice had and this one has not. */
+static int legacy_removed(const struct voice_desc *v, const char *k, size_t kn)
+{
+    const struct legacy_voice *lv = legacy_of(v);
+
+    for (unsigned j = 0; lv && j < CONTROLS && lv->ctl[j]; j++) {
+        size_t nl = slen(lv->ctl[j]);
+
+        if (voice_ctl(v, lv->ctl[j]) < 0 && (kn == 7 + nl || kn == 7 + nl + 3) && ieqn(k + 7, lv->ctl[j], nl) &&
+            (kn == 7 + nl || ieqn(k + 7 + nl, "Mod", 3))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static const struct flag_key {
     const char *name;
     size_t off;
@@ -478,6 +549,30 @@ static const struct flag_key {
     { "MixModIsFader", offsetof(struct sampler_cfg, mixmod_fader), 1 },
 };
 #define FLAG_KEYS (sizeof(flag_keys) / sizeof(flag_keys[0]))
+
+/* Zone layout of the channel being parsed (ours, MZones): Zone section k
+ * lands in zone sec_abs - 1 (0: dropped), MZone<n> keys in zone mz_abs[n-1]
+ * (-1 a sample letter or none, -2 a machine zone whose source is unknown). */
+static uint8_t sec_abs[CHANNELS][8];
+static int8_t mz_abs[CHANNELS][8];
+static uint8_t has_layout, range_set, step_auto, src_marked, ofs_marked;
+static uint8_t zone_present[CHANNELS];
+static int cur_ch;
+
+static int mzones_valid(const char *v, size_t n)
+{
+    if (!n || n > 8) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int c = lower((unsigned char)v[i]);
+
+        if (c != 's' && c != 'm') {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 /* Zone keys; channel-level positions are zone 1's (stock moves them there). */
 static int zone_key(struct zone_cfg *z, const struct line *l, int chan_level)
@@ -515,6 +610,28 @@ static int zone_key(struct zone_cfg *z, const struct line *l, int chan_level)
     }
     return 0;
 }
+
+static struct zone_cfg zone_sink;
+
+/* Files written before the source controls named channels (no MachineSources line): DP-WAVE's SYNC
+ * and development builds' MSRC store "the previous channel", read by channel ch as CH(ch-1), channel 1
+ * as CH8. SID's MSRC in 2026.4.0 files is MFRQ (below 64) or PRCH, the previous note on the voice. */
+static uint8_t src_ctl(const struct voice_param *pp, int x)
+{
+    if (!pp->src_first || (src_marked >> cur_ch & 1)) {
+        return (uint8_t)x;
+    }
+    if (slen(pp->name) == 4 && ieqn(pp->name, "MSRC", 4)) {
+        return (uint8_t)(x >= 64 ? param_choice_value(pp->choice, 1 /* PREV */)
+                                 : param_choice_index(pp->choice, x) ? param_choice_value(pp->choice, 0) : x);
+    }
+    if (param_choice_index(pp->choice, x) >= pp->src_first) {
+        x = param_choice_value(pp->choice, pp->src_first + (cur_ch + CHANNELS - 1) % CHANNELS);
+    }
+    return (uint8_t)x;
+}
+
+static int zone0_abs(void) { return (int)sec_abs[cur_ch][0] - 1; }
 
 static int sampler_key(struct sampler_cfg *sc, const struct line *l)
 {
@@ -567,7 +684,111 @@ static int sampler_key(struct sampler_cfg *sc, const struct line *l)
             return parse_route(v, vn, &sc->mod[i]);
         }
     }
-    return zone_key(&sc->zone[0], l, 1);
+    if (ieq(k, kn, "MZoneRange")) {
+        if (!parse_int(v, vn, 0, ZR_SPLIT, &x)) {
+            return 0;
+        }
+        range_set |= (uint8_t)(1u << cur_ch);
+        sc->range = (uint8_t)x;
+        return 1;
+    }
+    if (ieq(k, kn, "MZoneHold")) {
+        return parse_int(v, vn, 0, ZH_ALL, &x) && ((sc->hold = (uint8_t)x), 1);
+    }
+    if (ieq(k, kn, "MZoneMix")) {
+        return parse_int(v, vn, 0, ZX_ALL, &x) && ((sc->zmix = (uint8_t)x), 1);
+    }
+    if (ieq(k, kn, "MZoneWidth")) {
+        return parse_int(v, vn, 0, ZWIDTH_DEFAULT, &x) && ((sc->width = (uint8_t)x), 1);
+    }
+    if (ieq(k, kn, "MZoneStep")) {
+        if (ieq(v, vn, "auto")) {
+            step_auto |= (uint8_t)(1u << cur_ch);
+            sc->stepm = ZS_VOLT;
+            sc->step = 0;
+            return 1;
+        }
+        if (!parse_ranged(v, vn, 2, -1000, 1000, &x)) {
+            return 0;
+        }
+        step_auto &= (uint8_t)~(1u << cur_ch);
+        sc->stepm = ZS_VOLT;
+        sc->step = (int16_t)x;
+        return 1;
+    }
+    if (ieq(k, kn, "MZoneBy")) {
+        if (ieq(v, vn, "volt")) {
+            sc->rby = ZB_VOLT;
+            return 1;
+        }
+        return ieq(v, vn, "zone");
+    }
+    if (zone0_abs() >= 0) {
+        return zone_key(&sc->zone[zone0_abs()], l, 1);
+    }
+    return zone_key(&zone_sink, l, 1);
+}
+
+/* A saved STEP AUTO is the LINEAR step it computed: RANGE span / zone count. */
+static int16_t auto_step(const struct sampler_cfg *s)
+{
+    int n = 0, lo, span;
+
+    while (n < ZONES && ZONE_LIVE(&s->zone[n])) {
+        n++;
+    }
+    lo = s->range == ZR_PM5 ? -500 : s->range == ZR_0_5 ? 0 : n ? s->zone[n - 1].minv : -500;
+    lo = lo < -500 ? -500 : lo > 499 ? 499 : lo;
+    span = 500 - lo;
+    n = n ? n : 1;
+    return (int16_t)((2 * span + n) / (2 * n));
+}
+
+/* MZone<n><key>: machine zone n's source, position keys and parameters. */
+static int mzone_key(struct channel_cfg *c, const struct line *l)
+{
+    const char *k = l->key + 6, *v = l->val;
+    size_t kn = l->klen - 6, vn = l->vlen;
+    int n = l->key[5] - '0', a, x;
+    struct zone_cfg *z;
+    const struct voice_desc *vc;
+
+    if (n < 1 || n > 8 || !(has_layout >> cur_ch & 1)) {
+        return 0;
+    }
+    a = mz_abs[cur_ch][n - 1];
+    if (a == -2) {
+        return 1;
+    }
+    if (a < 0) {
+        return 0;
+    }
+    z = &c->s.zone[a];
+    vc = voices[z->machine];
+    if (ieq(k, kn, "Source")) {
+        return 1;
+    }
+    if (ieq(k, kn, "MinVoltage")) {
+        return parse_ranged(v, vn, 2, -500, 500, &x) && ((z->minv = (int16_t)x), 1);
+    }
+    if (ieq(k, kn, "PitchOffset")) {
+        return parse_ranged(v, vn, 2, -9600, 6000, &x) && ((z->pitch = (int16_t)x), 1);
+    }
+    if (ieq(k, kn, "LevelOffset")) {
+        return parse_ranged(v, vn, 1, -900, 60, &x) && ((z->level = (int16_t)x), 1);
+    }
+    for (unsigned i = 0; vc && i < vc->nparams && i < CONTROLS; i++) {
+        const struct voice_param *pp = &vc->params[i];
+        size_t nl = slen(pp->name);
+
+        if (kn == nl && ieqn(k, pp->name, nl)) {
+            return parse_int(v, vn, pp->min, pp->max, &x) && ((z->ctrl[i] = src_ctl(pp, x)), 1);
+        }
+        if (kn == nl + 3 && ieqn(k, pp->name, nl) && ieqn(k + nl, "Mod", 3)) {
+            return parse_route(v, vn, &z->mod[i]);
+        }
+    }
+    return 0;
 }
 
 static int chan_key(struct channel_cfg *c, const struct line *l)
@@ -576,6 +797,15 @@ static int chan_key(struct channel_cfg *c, const struct line *l)
     size_t kn = l->klen, vn = l->vlen;
     int x, d;
 
+    if (ieq(k, kn, "Waves")) {
+        return 1;
+    }
+    if (ieq(k, kn, "MZones")) {
+        return mzones_valid(v, vn);
+    }
+    if (kn > 6 && ieqn(k, "MZone", 5) && digit((unsigned char)k[5])) {
+        return mzone_key(c, l);
+    }
     if (ieq(k, kn, "Pitch")) {
         return parse_ranged(v, vn, 2, -9600, 6000, &x) && ((c->pitch = (int16_t)x), 1);
     }
@@ -616,21 +846,30 @@ static int chan_key(struct channel_cfg *c, const struct line *l)
     if (d >= 0) {
         return parse_route(v, vn, &c->mod[d]);
     }
-    if (kn > 7 && ieqn(k, "Machine", 7) && voices[c->machine]) {
-        const struct voice_desc *vc = voices[c->machine];
+    if (ieq(k, kn, "MachineSources")) {
+        return 1;
+    }
+    if (ieq(k, kn, "MRightLayout")) {
+        ofs_marked |= (uint8_t)(1u << cur_ch);
+        return 1;
+    }
+    if (kn > 7 && ieqn(k, "Machine", 7) && voices[preset_machine(c)]) {
+        struct zone_cfg *z = &c->s.zone[0];
+        const struct voice_desc *vc = voices[z->machine];
 
         for (unsigned i = 0; i < vc->nparams && i < CONTROLS; i++) {
             const struct voice_param *pp = &vc->params[i];
             size_t nl = slen(pp->name);
 
             if (kn == 7 + nl && ieqn(k + 7, pp->name, nl)) {
-                return parse_int(v, vn, pp->min, pp->max, &x) && ((c->ctrl[i] = (uint8_t)x), 1);
+                return parse_int(v, vn, pp->min, pp->max, &x) && ((z->ctrl[i] = src_ctl(pp, x)), 1);
             }
             if (kn == 7 + nl + 3 && ieqn(k + 7, pp->name, nl) &&
                 ieqn(k + 7 + nl, "Mod", 3)) {
-                return parse_route(v, vn, &c->mod[D_CTRL + i]);
+                return parse_route(v, vn, &z->mod[i]);
             }
         }
+        return legacy_removed(vc, k, kn);
     }
     return 0;
 }
@@ -759,6 +998,9 @@ static int ta_kind(const char *k, size_t n)
         return TA_OURS;
     }
     if (n > 5 && ieqn(k, "MixFX", 5)) {
+        return TA_OURS;
+    }
+    if (n > 7 && ieqn(k, "MZone", 5) && (ieqn(k + 5, "EQ", 2) || ieqn(k + 5, "FILT", 4))) {
         return TA_OURS;
     }
     if (n >= 5 && ieqn(k, "Grain", 5)) {
@@ -931,7 +1173,9 @@ static int ta_timelock(struct preset *p, const struct line *l)
         return 0;
     }
     if (zone >= 0) {
-        p->ch[ch].s.zone[zone].beats = (uint8_t)ta_clamp(n[0], 0, TIME_LOCK_BEATS_MAX);
+        if (sec_abs[ch][zone]) {
+            p->ch[ch].s.zone[sec_abs[ch][zone] - 1].beats = (uint8_t)ta_clamp(n[0], 0, TIME_LOCK_BEATS_MAX);
+        }
         return 1;
     }
     struct timelock_value *t = &p->ch[ch].tl;
@@ -944,21 +1188,27 @@ static int ta_timelock(struct preset *p, const struct line *l)
 }
 
 /* One of our lines; 0 if it isn't one we take (then kept). */
+/* Channels whose Zone sections and per-zone Tallent lines are dropped on
+ * load (a legacy machine channel, and a Stereo/Right channel of one). */
+static uint8_t zone_drop;
+
 static int ta_line(struct preset *p, const struct line *l)
 {
     const char *k = l->key, *ke = l->key + l->klen, *v = l->val, *ve = l->val + l->vlen;
-    int filter = lower(k[0]) == 'f', cv, right, ch, zone = -1, wanted, count = 0, n[TA_NUMBERS_MAX], more;
+    int machine = l->klen > 5 && ieqn(k, "MZone", 5), filter, cv, right, ch, zone = -1, wanted, count = 0;
+    int n[TA_NUMBERS_MAX], more;
     unsigned dec;
 
-    if (lower(k[0]) == 'm') {
+    if (machine) {
+        k += 5;
+    } else if (lower(k[0]) == 'm') {
         return ta_mixfx(p, l);
-    }
-    if (lower(k[0]) == 'g') {
+    } else if (lower(k[0]) == 'g') {
         return ta_grain(p, l);
-    }
-    if (lower(k[0]) == 't') {
+    } else if (lower(k[0]) == 't') {
         return ta_timelock(p, l);
     }
+    filter = lower(k[0]) == 'f';
 
     k += filter ? 4 : 2;
     cv = ke - k >= 2 && ieqn(k, "CV", 2);
@@ -978,6 +1228,23 @@ static int ta_line(struct preset *p, const struct line *l)
     }
     if (k != ke) {
         return 0;
+    }
+    if (machine) {
+        if (zone < 0 || !(has_layout >> ch & 1)) {
+            return 0;
+        }
+        zone = mz_abs[ch][zone];
+        if (zone == -2) {
+            return 1;
+        }
+        if (zone < 0 || !p->ch[ch].s.zone[zone].machine) {
+            return 0;
+        }
+    } else if (zone >= 0) {
+        zone = zone_drop >> ch & 1 ? -2 : (int)sec_abs[ch][zone] - 1;
+        if (zone == -2 || zone == -1) {
+            return 1;
+        }
     }
     wanted = right ? 1 : cv ? 2 * (filter ? TA_FILTER_MODS : TA_EQ_MODS) : filter ? TA_FILTER_NUMBERS : TA_EQ_NUMBERS;
     dec = cv || right ? 0 : filter ? TA_FILTER_DECIMALS : TA_EQ_DECIMALS;
@@ -1036,7 +1303,9 @@ static int ta_line(struct preset *p, const struct line *l)
 
 int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
 {
-    int recognised = 0;
+    int recognised = 0, mach[CHANNELS] = { 0 }, mode[CHANNELS] = { 0 };
+    char lay[CHANNELS][9] = { { 0 } };
+    uint8_t mzsrc[CHANNELS][8] = { { 0 } }, zsec = 0;
 
     if (!buf || !p) {
         return YML_E_ARG;
@@ -1057,9 +1326,22 @@ int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
         p->reverb_edit[e] = -1;
         p->reverb_route[e].source = TA_SRC_OFF;
     }
+    zone_drop = 0;
+    has_layout = 0;
+    src_marked = 0;
+    ofs_marked = 0;
+    range_set = 0;
+    step_auto = 0;
+    memset(zone_present, 0, sizeof(zone_present));
+    for (int c = 0; c < CHANNELS; c++) {
+        for (int z = 0; z < 8; z++) {
+            sec_abs[c][z] = (uint8_t)(z + 1);
+            mz_abs[c][z] = -1;
+        }
+    }
 
     for (int pass = 0; pass < 2; pass++) {
-        int where = W_PRESET, ch = 0, zone = 0;
+        int where = W_PRESET, ch = 0, zone = 0, zabs = 0;
         size_t pos = 0;
 
         while (pos < len) {
@@ -1095,8 +1377,14 @@ int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
                     if (l.number >= 1 && l.number <= 8) {
                         where = W_ZONE;
                         zone = l.number - 1;
-                        if (k && pass) {
-                            k->zone_seen[ch] |= (uint8_t)(1u << zone);
+                        zone_present[ch] |= (uint8_t)(!pass << zone);
+                        zabs = (int)sec_abs[ch][zone] - 1;
+                        if (pass && !(zone_drop >> ch & 1) && zabs >= 0) {
+                            zsec |= (uint8_t)(1u << ch);
+                            if (k) {
+                                k->zone_seen[ch] |= (uint8_t)(1u << zone);
+                                k->zmap[ch][zone] = (uint8_t)(zabs + 1);
+                            }
                         }
                     } else {
                         where = W_IGNORE;
@@ -1111,8 +1399,29 @@ int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
                     int m = resolve_machine(l.val, l.vlen);
 
                     if (m >= 0) {
-                        p->ch[ch].machine = (uint8_t)m;
+                        mach[ch] = m;
                     }
+                } else if (where == W_CHAN && l.kind == L_KV && ieq(l.key, l.klen, "MZones")) {
+                    if (mzones_valid(l.val, l.vlen)) {
+                        memset(lay[ch], 0, sizeof(lay[ch]));
+                        for (size_t i = 0; i < l.vlen; i++) {
+                            lay[ch][i] = (char)lower((unsigned char)l.val[i]);
+                        }
+                    }
+                } else if (where == W_CHAN && l.kind == L_KV && l.klen == 12 && ieqn(l.key, "MZone", 5) &&
+                           l.key[5] >= '1' && l.key[5] <= '8' && ieqn(l.key + 6, "Source", 6)) {
+                    int m = resolve_machine(l.val, l.vlen);
+
+                    mzsrc[ch][l.key[5] - '1'] = (uint8_t)(m > 0 ? m : 0);
+                } else if (where == W_CHAN && l.kind == L_KV && ieq(l.key, l.klen, "ChannelMode")) {
+                    int x;
+
+                    if (parse_int(l.val, l.vlen, 0, MODE_COUNT - 1, &x)) {
+                        mode[ch] = x;
+                    }
+                }
+                if (where == W_CHAN && l.kind == L_KV && ieq(l.key, l.klen, "MachineSources")) {
+                    src_marked |= (uint8_t)(1u << ch);
                 }
                 continue;
             }
@@ -1128,13 +1437,19 @@ int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
                 if (k) {
                     k->lost++;
                 }
+            } else if (where == W_ZONE && ((zone_drop >> ch & 1) || zabs < 0)) {
+                continue;
+            } else if (where == W_CHAN && (zone_drop >> ch & 1) && !mach[ch] && l.kind == L_KV && l.klen >= 7 &&
+                       ieqn(l.key, "Machine", 7)) {
+                continue;
             } else if (where == W_ZONE) {
-                if (l.kind == L_KV && zone_key(&p->ch[ch].s.zone[zone], &l, 0)) {
+                if (l.kind == L_KV && zone_key(&p->ch[ch].s.zone[zabs], &l, 0)) {
                     recognised = 1;
                 } else {
                     keep(k, SEC_ZONE + ch * 8 + zone, &l);
                 }
             } else if (where == W_CHAN) {
+                cur_ch = ch;
                 if (l.kind == L_KV && chan_key(&p->ch[ch], &l)) {
                     recognised = 1;
                 } else {
@@ -1148,7 +1463,75 @@ int yml_parse(const char *buf, size_t len, struct preset *p, struct yml_keep *k)
         }
         if (pass == 0) {
             for (int c = 0; c < CHANNELS; c++) {
-                blank_channel(&p->ch[c], p->ch[c].machine);
+                mach[c] = lay[c][0] ? 0 : mach[c];
+            }
+            for (int c = 0; c < CHANNELS; c++) {
+                int pc = c;
+
+                while (pc > 0 && mode[pc] == MODE_STEREO) {
+                    pc--;
+                }
+                if (mach[pc] && pc != c) {
+                    mach[c] = 0;
+                    zone_drop |= (uint8_t)(1u << c);
+                }
+            }
+            for (int c = 0; c < CHANNELS; c++) {
+                size_t len = slen(lay[c]);
+                int a = 0, ns = 0, nsamp = 0;
+
+                if (len) {
+                    has_layout |= (uint8_t)(1u << c);
+                    for (size_t i = 0; i < len; i++) {
+                        if (lay[c][i] == 'm') {
+                            mz_abs[c][i] = mzsrc[c][i] ? (int8_t)a++ : -2;
+                        } else {
+                            sec_abs[c][ns] = (uint8_t)(zone_present[c] >> ns & 1 ? a++ + 1 : 0);
+                            nsamp += sec_abs[c][ns++] != 0;
+                        }
+                    }
+                    while (ns < 8) {
+                        sec_abs[c][ns++] = 0;
+                    }
+                }
+                zone_drop |= (uint8_t)(mach[c] ? 1u << c : 0u);
+                blank_channel(&p->ch[c], mach[c]);
+                for (size_t i = 0; i < len; i++) {
+                    if (mz_abs[c][i] >= 0) {
+                        preset_zone_set_source(&p->ch[c].s.zone[mz_abs[c][i]], mzsrc[c][i]);
+                    }
+                }
+                if (len && !nsamp) {
+                    p->ch[c].s.play_mode = PLAY_DEFAULT(p->ch[c].s.zone[0].machine);
+                }
+            }
+        }
+    }
+    for (int c = 0; c < CHANNELS; c++) {
+        struct sampler_cfg *s = &p->ch[c].s;
+
+        if (!(range_set >> c & 1)) {
+            int zones = zsec >> c & 1;
+
+            for (int z = 0; z < ZONES; z++) {
+                zones |= s->zone[z].machine != 0;
+            }
+            s->range = zones ? ZR_SPLIT : ZR_PM5;
+        }
+        if (step_auto >> c & 1) {
+            s->step = auto_step(s);
+        }
+    }
+    for (int c = 1; c < CHANNELS; c++) {
+        if (p->ch[c].mode == MODE_STEREO) {
+            int pc = c;
+
+            while (pc > 0 && p->ch[pc].mode == MODE_STEREO) {
+                pc--;
+            }
+            preset_copy_setup(&p->ch[c].s, &p->ch[pc].s);
+            if (!(ofs_marked >> c & 1)) {
+                legacy_offsets(&p->ch[c], voices[p->ch[pc].s.zone[0].machine]);
             }
         }
     }
@@ -1169,9 +1552,11 @@ int yml_samples(const struct yml_keep *k, struct yml_samples *s)
             break;
         }
         if (sec >= SEC_ZONE && sec < SEC_ZONE + CHANNELS * YML_ZONES) {
+            uint32_t ch = (sec - SEC_ZONE) / YML_ZONES, at = k->zmap[ch][(sec - SEC_ZONE) % YML_ZONES];
+
             parse_line((const char *)k->pool + i + 2, n, &l);
-            if (l.kind == L_KV && ieq(l.key, l.klen, "Sample") && l.vlen && l.vlen <= YML_SAMPLE_LEN) {
-                char *d = s->name[(sec - SEC_ZONE) / YML_ZONES][(sec - SEC_ZONE) % YML_ZONES];
+            if (at && l.kind == L_KV && ieq(l.key, l.klen, "Sample") && l.vlen && l.vlen <= YML_SAMPLE_LEN) {
+                char *d = s->name[ch][at - 1];
 
                 found += !d[0];
                 memcpy(d, l.val, l.vlen);
@@ -1179,6 +1564,93 @@ int yml_samples(const struct yml_keep *k, struct yml_samples *s)
             }
         }
         i += 2 + n;
+    }
+    return found;
+}
+
+/* One `Waves` value: names separated by commas; a name with a comma or edge spaces is quoted ("), which
+ * no FAT name contains. An empty quoted entry is a slot with no name; other empty entries are skipped. */
+static void waves_value(const char *v, size_t n, unsigned c, struct yml_waves *s)
+{
+    size_t a = 0;
+
+    while (a < n) {
+        size_t f = a, e;
+        int quoted = 0;
+
+        while (f < n && (v[f] == ' ' || v[f] == '\t')) {
+            f++;
+        }
+        if (f < n && v[f] == '"') {
+            quoted = 1;
+            f++;
+            e = f;
+            while (e < n && v[e] != '"') {
+                e++;
+            }
+            a = e < n ? e + 1 : e;
+            while (a < n && v[a] != ',') {
+                a++;
+            }
+        } else {
+            e = f;
+            while (e < n && v[e] != ',') {
+                e++;
+            }
+            a = e;
+            while (e > f && (v[e - 1] == ' ' || v[e - 1] == '\t')) {
+                e--;
+            }
+        }
+        a++;
+        if (e <= f && !quoted) {
+            continue;
+        }
+        if (s->count[c] >= WAVE_FILES_MAX) {
+            s->lost++;
+            continue;
+        }
+        if (e - f > YML_SAMPLE_LEN) {
+            s->cut++;
+            e = f + YML_SAMPLE_LEN;
+        }
+        memcpy(s->name[c][s->count[c]], v + f, e - f);
+        s->name[c][s->count[c]][e - f] = 0;
+        s->count[c]++;
+    }
+}
+
+int yml_parse_waves(const char *buf, size_t len, struct yml_waves *s)
+{
+    size_t pos = 0;
+    int ch = -1, zone = 0, found = 0;
+
+    memset(s, 0, sizeof(*s));
+    while (buf && pos < len) {
+        const char *t = buf + pos;
+        size_t n = 0;
+        struct line l;
+
+        while (n < len - pos && t[n] != '\n') {
+            n++;
+        }
+        pos += n + (n < len - pos);
+        parse_line(t, n, &l);
+        if (l.kind == L_SECTION) {
+            if (l.section == S_PRESET) {
+                ch = -1;
+            } else if (l.section == S_CHANNEL) {
+                ch = l.number >= 1 && l.number <= CHANNELS ? l.number - 1 : -1;
+                zone = 0;
+            } else {
+                zone = 1;
+            }
+        } else if (l.kind == L_KV && ch >= 0 && !zone && ieq(l.key, l.klen, "Waves")) {
+            waves_value(l.val, l.vlen, (unsigned)ch, s);
+        }
+    }
+    for (int c = 0; c < CHANNELS; c++) {
+        found += s->count[c];
     }
     return found;
 }
@@ -1340,7 +1812,7 @@ static void put_zone(struct wr *w, const struct zone_cfg *z)
     }
 }
 
-static void put_sampler(struct wr *w, const struct sampler_cfg *s, int machine)
+static void put_sampler(struct wr *w, const struct sampler_cfg *s, int machine, int right)
 {
     if (s->attack) {
         put_key(w, 4, "Attack");
@@ -1372,7 +1844,9 @@ static void put_sampler(struct wr *w, const struct sampler_cfg *s, int machine)
         putc_(w, '\n');
     }
     for (int i = 0; i < SM_COUNT; i++) {
-        put_route(w, 4, smod_key[i], "", "", &s->mod[i]);
+        if (i != SM_WIDTH || !right) {
+            put_route(w, 4, smod_key[i], "", "", &s->mod[i]);
+        }
     }
     if (s->zones_cv != CV_OFF) {
         put_key(w, 4, "ZonesCV");
@@ -1422,12 +1896,81 @@ static void put_number(struct wr *w, const char *what, int n)
     puts_(w, " :\n");
 }
 
+/* Zone z's number among the sample zones (what stock's Zone sections and
+ * Tallent's Z<n> keys call it). */
+static int zone_sec(const struct sampler_cfg *s, int z)
+{
+    int n = 0;
+
+    for (int i = 0; i < z; i++) {
+        n += !s->zone[i].machine;
+    }
+    return n;
+}
+
+static void put_mz(struct wr *w, int n, const char *name, int v, int dec, int plus)
+{
+    indent(w, 4);
+    puts_(w, "MZone");
+    putc_(w, (char)('1' + n));
+    puts_(w, name);
+    puts_(w, " : ");
+    put_fixed(w, v, dec, plus, 0);
+    putc_(w, '\n');
+}
+
+static void put_machine_zone(struct wr *w, const struct zone_cfg *z, int n)
+{
+    const struct voice_desc *v = voices[z->machine];
+    char key[8] = "MZone?";
+
+    key[5] = (char)('1' + n);
+    indent(w, 4);
+    puts_(w, key);
+    puts_(w, "Source : ");
+    puts_(w, v->name);
+    putc_(w, '\n');
+    if (z->minv) {
+        put_mz(w, n, "MinVoltage", z->minv, 2, 1);
+    }
+    if (z->pitch) {
+        put_mz(w, n, "PitchOffset", z->pitch, 2, 1);
+    }
+    if (z->level) {
+        put_mz(w, n, "LevelOffset", z->level, 1, 1);
+    }
+    for (unsigned i = 0; i < v->nparams && i < CONTROLS; i++) {
+        indent(w, 4);
+        puts_(w, key);
+        puts_(w, v->params[i].name);
+        puts_(w, " : ");
+        put_fixed(w, z->ctrl[i], 0, 0, 0);
+        putc_(w, '\n');
+        put_route(w, 4, key, v->params[i].name, "Mod", &z->mod[i]);
+    }
+}
+
 static void put_channel(struct wr *w, const struct preset *p, const struct yml_keep *k, int c)
 {
     const struct channel_cfg *ch = &p->ch[c];
-    const struct voice_desc *v = ch->machine < VOICE_COUNT ? voices[ch->machine] : 0;
+    const struct sampler_cfg *s = &ch->s;
     size_t start = w->len;
     size_t body;
+    int len = 0, machines = 0, srcs = 0, dflt = s->zone[0].machine, zones, right = c > 0 && ch->mode == MODE_STEREO;
+
+    for (int z = 0; z < ZONES; z++) {
+        if (ZONE_LIVE(&s->zone[z])) {
+            len = z + 1;
+        }
+    }
+    for (int z = 0; z < len; z++) {
+        machines += s->zone[z].machine != 0;
+        srcs |= voices[s->zone[z].machine] && voice_source_ctl(voices[s->zone[z].machine]) >= 0;
+    }
+    if (machines < len) {
+        dflt = 0;
+    }
+    zones = len || (k && k->zone_seen[c]);
 
     indent(w, 2);
     put_number(w, "Channel", c + 1);
@@ -1459,7 +2002,7 @@ static void put_channel(struct wr *w, const struct preset *p, const struct yml_k
     put_route(w, 4, "PanMod", "", "", &ch->mod[D_PAN]);
     put_route(w, 4, "MixMod", "", "", &ch->mod[D_MIX]);
     put_route(w, 4, "MLevelMod", "", "", &ch->mod[D_LEVEL]);
-    put_sampler(w, &ch->s, ch->machine);
+    put_sampler(w, s, dflt, right);
     if (!ch->mix_on) {
         put_kv(w, 4, "MMixOn", 0, 0, 0, 0);
     }
@@ -1468,32 +2011,102 @@ static void put_channel(struct wr *w, const struct preset *p, const struct yml_k
             put_kv(w, 4, ofs_keys[i].name, ch->ofs[ofs_keys[i].idx], ofs_keys[i].dec, 1, 0);
         }
     }
-    if (v) {
-        indent(w, 4);
-        puts_(w, "Machine : ");
-        puts_(w, v->name);
-        putc_(w, '\n');
-        for (unsigned i = 0; i < v->nparams && i < CONTROLS; i++) {
-            indent(w, 4);
-            puts_(w, "Machine");
-            puts_(w, v->params[i].name);
-            puts_(w, " : ");
-            put_fixed(w, ch->ctrl[i], 0, 0, 0);
-            putc_(w, '\n');
-            put_route(w, 4, "Machine", v->params[i].name, "Mod", &ch->mod[D_CTRL + i]);
+    if (!right) {
+        if (s->range != (zones ? ZR_SPLIT : ZR_PM5)) {
+            put_kv(w, 4, "MZoneRange", s->range, 0, 0, 0);
+        }
+        if (s->hold) {
+            put_kv(w, 4, "MZoneHold", s->hold, 0, 0, 0);
+        }
+        if (s->zmix) {
+            put_kv(w, 4, "MZoneMix", s->zmix, 0, 0, 0);
+        }
+        if (s->width != ZWIDTH_DEFAULT) {
+            put_kv(w, 4, "MZoneWidth", s->width, 0, 0, 0);
+        }
+        if (s->stepm == ZS_VOLT) {
+            put_kv(w, 4, "MZoneStep", s->step, 2, 1, 0);
+        }
+        if (s->rby == ZB_VOLT) {
+            put_key(w, 4, "MZoneBy");
+            puts_(w, "VOLT\n");
         }
     }
-    for (int z = 0; z < 8; z++) {
+    if (srcs) {
+        put_kv(w, 4, "MachineSources", 1, 0, 0, 0);
+    }
+    for (unsigned i = 0; i < CONTROLS; i++) {
+        if (ch->ofs[PO_CTRL + i]) {
+            put_kv(w, 4, "MRightLayout", 1, 0, 0, 0);
+            break;
+        }
+    }
+    if (yml_sample_name && ch->nwave_files) {
+        size_t col = 0;
+
+        for (unsigned f = 0; f < ch->nwave_files; f++) {
+            const char *nm = ch->wave_files[f] ? yml_sample_name(ch->wave_files[f]) : 0;
+            size_t len = nm ? slen(nm) : 0;
+            int quote = 0;
+
+            if (!nm) {
+                nm = "";
+            }
+            quote = !len;
+            for (size_t j = 0; j < len; j++) {
+                quote |= nm[j] == ',' || ((j == 0 || j == len - 1) && nm[j] == ' ');
+            }
+            if (quote) {
+                len += 2;
+            }
+            if (!col || col + len + 2 > WAVES_LINE_MAX) {
+                if (col) {
+                    putc_(w, '\n');
+                }
+                put_key(w, 4, "Waves");
+                col = 0;
+            } else {
+                puts_(w, ", ");
+                col += 2;
+            }
+            if (quote) {
+                putc_(w, '"');
+            }
+            puts_(w, nm);
+            if (quote) {
+                putc_(w, '"');
+            }
+            col += len;
+        }
+        if (col) {
+            putc_(w, '\n');
+        }
+    }
+    if (machines) {
+        indent(w, 4);
+        puts_(w, "MZones : ");
+        for (int z = 0; z < len; z++) {
+            putc_(w, s->zone[z].machine ? 'M' : 'S');
+        }
+        putc_(w, '\n');
+        for (int z = 0; z < len; z++) {
+            if (s->zone[z].machine) {
+                put_machine_zone(w, &s->zone[z], z);
+            }
+        }
+    }
+    for (int z = 0; z < ZONES; z++) {
         size_t zs = w->len;
 
-        const struct zone_cfg *zc = &ch->s.zone[z];
+        const struct zone_cfg *zc = &s->zone[z];
         const char *sn = yml_sample_name && zc->smp ? yml_sample_name(zc->smp) : 0;
+        int sec = zone_sec(s, z);
 
-        if (yml_sample_name && !sn) {
+        if (zc->machine || (yml_sample_name && !sn)) {
             continue;
         }
         indent(w, 4);
-        put_number(w, "Zone", z + 1);
+        put_number(w, "Zone", sec + 1);
         {
             size_t zb = w->len;
 
@@ -1502,9 +2115,9 @@ static void put_channel(struct wr *w, const struct preset *p, const struct yml_k
                 puts_(w, sn);
                 putc_(w, '\n');
             }
-            put_kept(w, k, SEC_ZONE + c * 8 + z, 6);
+            put_kept(w, k, SEC_ZONE + c * 8 + sec, 6);
             put_zone(w, zc);
-            if (w->len == zb && !(k && (k->zone_seen[c] >> z & 1))) {
+            if (w->len == zb && !(k && (k->zone_seen[c] >> sec & 1))) {
                 w->len = zs;
             }
         }
@@ -1580,8 +2193,19 @@ static void ta_filter_numbers(const struct filter_value *f, int *n)
 
 /* A channel's records are written when they differ from the defaults; a
  * zone with its own always has its first line. */
-static void ta_put_eq(struct wr *w, const struct eq_value *e, int ch, int zone)
+static const char *ta_name(char *b, int machine, const char *name)
 {
+    if (!machine) {
+        return name;
+    }
+    memcpy(b, "MZone", 5);
+    memcpy(b + 5, name, slen(name) + 1);
+    return b;
+}
+
+static void ta_put_eq(struct wr *w, const struct eq_value *e, int ch, int zone, int machine)
+{
+    char b[16];
     static struct eq_value plain;
     int n[TA_NUMBERS_MAX], std[TA_EQ_NUMBERS];
 
@@ -1589,15 +2213,16 @@ static void ta_put_eq(struct wr *w, const struct eq_value *e, int ch, int zone)
     ta_eq_numbers(&plain, std);
     ta_eq_numbers(e, n);
     if (zone >= 0 || memcmp(n, std, sizeof(std))) {
-        ta_put(w, "EQ", ch, zone, n, TA_EQ_NUMBERS, TA_EQ_DECIMALS);
+        ta_put(w, ta_name(b, machine, "EQ"), ch, zone, n, TA_EQ_NUMBERS, TA_EQ_DECIMALS);
     }
     if (ta_routes_out(e->source, e->amount, n, TA_EQ_MODS)) {
-        ta_put(w, "EQCV", ch, zone, n, 2 * TA_EQ_MODS, 0);
+        ta_put(w, ta_name(b, machine, "EQCV"), ch, zone, n, 2 * TA_EQ_MODS, 0);
     }
 }
 
-static void ta_put_filter(struct wr *w, const struct filter_value *f, int ch, int zone)
+static void ta_put_filter(struct wr *w, const struct filter_value *f, int ch, int zone, int machine)
 {
+    char b[16];
     static struct filter_value plain;
     int n[TA_NUMBERS_MAX], std[TA_FILTER_NUMBERS];
 
@@ -1605,14 +2230,14 @@ static void ta_put_filter(struct wr *w, const struct filter_value *f, int ch, in
     ta_filter_numbers(&plain, std);
     ta_filter_numbers(f, n);
     if (zone >= 0 || memcmp(n, std, sizeof(std))) {
-        ta_put(w, "FILT", ch, zone, n, TA_FILTER_NUMBERS, TA_FILTER_DECIMALS);
+        ta_put(w, ta_name(b, machine, "FILT"), ch, zone, n, TA_FILTER_NUMBERS, TA_FILTER_DECIMALS);
     }
     if (ta_routes_out(f->source, f->amount, n, TA_FILTER_MODS)) {
-        ta_put(w, "FILTCV", ch, zone, n, 2 * TA_FILTER_MODS, 0);
+        ta_put(w, ta_name(b, machine, "FILTCV"), ch, zone, n, 2 * TA_FILTER_MODS, 0);
     }
     if (f->right) {
         n[0] = f->right * TA_CENTS_PER_STEP;
-        ta_put(w, "FILTR", ch, zone, n, 1, 0);
+        ta_put(w, ta_name(b, machine, "FILTR"), ch, zone, n, 1, 0);
     }
 }
 
@@ -1622,16 +2247,24 @@ static void ta_put_all(struct wr *w, const struct preset *p, const struct yml_ke
     for (int c = 0; c < CHANNELS; c++) {
         const struct channel_cfg *ch = &p->ch[c];
 
-        ta_put_eq(w, &ch->eq, c, -1);
+        ta_put_eq(w, &ch->eq, c, -1, 0);
         for (int z = 0; z < ZONES; z++) {
-            if (ch->s.zone[z].eq.override) {
-                ta_put_eq(w, &ch->s.zone[z].eq, c, z);
+            if (ch->s.zone[z].eq.override && !ch->s.zone[z].machine) {
+                ta_put_eq(w, &ch->s.zone[z].eq, c, zone_sec(&ch->s, z), 0);
             }
         }
-        ta_put_filter(w, &ch->filter, c, -1);
+        ta_put_filter(w, &ch->filter, c, -1, 0);
         for (int z = 0; z < ZONES; z++) {
-            if (ch->s.zone[z].filter.override) {
-                ta_put_filter(w, &ch->s.zone[z].filter, c, z);
+            if (ch->s.zone[z].filter.override && !ch->s.zone[z].machine) {
+                ta_put_filter(w, &ch->s.zone[z].filter, c, zone_sec(&ch->s, z), 0);
+            }
+        }
+        for (int z = 0; z < ZONES; z++) {
+            if (ch->s.zone[z].machine && ch->s.zone[z].eq.override) {
+                ta_put_eq(w, &ch->s.zone[z].eq, c, z, 1);
+            }
+            if (ch->s.zone[z].machine && ch->s.zone[z].filter.override) {
+                ta_put_filter(w, &ch->s.zone[z].filter, c, z, 1);
             }
         }
     }
@@ -1662,8 +2295,8 @@ static void ta_put_all(struct wr *w, const struct preset *p, const struct yml_ke
             ta_put(w, "TimeLock", c, -1, n, tempo ? 5 : 1, 0);
         }
         for (int z = 0; z < ZONES; z++) {
-            if ((n[0] = p->ch[c].s.zone[z].beats)) {
-                ta_put(w, "TimeLock", c, z, n, 1, 0);
+            if (!p->ch[c].s.zone[z].machine && (n[0] = p->ch[c].s.zone[z].beats)) {
+                ta_put(w, "TimeLock", c, zone_sec(&p->ch[c].s, z), n, 1, 0);
             }
         }
     }

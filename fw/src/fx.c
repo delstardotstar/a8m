@@ -22,7 +22,10 @@
 #define BUS_TAIL_BLOCKS (AUDIO_RATE / AUDIO_BLOCK * 3 / 2)
 #define BUS_QUIET_Q15   2
 
-int16_t ta_cv_counts[EQ_CV_INPUTS];
+uint8_t fx_zone_frame[CHANNELS] = { [0 ... CHANNELS - 1] = FX_ZONE_NONE };
+int16_t ta_cv_counts[EQ_CV_INPUTS * 9];
+volatile u8 ta_hold_on;
+volatile u32 ta_hold_gen;
 static int32_t xbuf[AUDIO_BLOCK][CHANNELS] __attribute__((aligned(16)));
 
 /* What the mix effects' settings switch on, from the main loop. */
@@ -40,7 +43,10 @@ static const struct zone_cfg *playing_zone(u32 master)
 {
     const struct channel_cfg *c = &preset.ch[master];
 
-    return c->machine ? 0 : &c->s.zone[engine_status.zone[master] & (ZONES - 1)];
+    if (c->s.zmix != ZX_ONE) {
+        return NULL;
+    }
+    return &c->s.zone[engine_status.zone[master] & (ZONES - 1)];
 }
 
 const struct eq_value *ta_eq_base(u32 master)
@@ -55,6 +61,60 @@ const struct filter_value *ta_filter_base(u32 master)
     const struct zone_cfg *z = playing_zone(master);
 
     return z && z->filter.override ? &z->filter : &preset.ch[master].filter;
+}
+
+u32 ta_zone_eq(u32 master)
+{
+    const struct channel_cfg *c = &preset.ch[master];
+
+    if (c->s.zmix != ZX_ONE) {
+        return 0;
+    }
+    for (u32 z = 0; z < ZONES; z++) {
+        if (c->s.zone[z].eq.override) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+u32 ta_zone_filter(u32 master)
+{
+    const struct channel_cfg *c = &preset.ch[master];
+
+    if (c->s.zmix != ZX_ONE) {
+        return 0;
+    }
+    for (u32 z = 0; z < ZONES; z++) {
+        if (c->s.zone[z].filter.override) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+const struct eq_value *ta_eq_zone(u32 master, u32 zone)
+{
+    const struct zone_cfg *z = &preset.ch[master].s.zone[zone];
+
+    return z->eq.override ? &z->eq : &preset.ch[master].eq;
+}
+
+const struct filter_value *ta_filter_zone(u32 master, u32 zone)
+{
+    const struct zone_cfg *z = &preset.ch[master].s.zone[zone];
+
+    return z->filter.override ? &z->filter : &preset.ch[master].filter;
+}
+
+u32 ta_zone(u32 master)
+{
+    return engine_status.zone[master] & (ZONES - 1);
+}
+
+u32 ta_zone_frame(u32 master)
+{
+    return fx_zone_frame[master];
 }
 
 void ta_eq_right(u32 channel, struct eq_value *eq)
@@ -89,6 +149,28 @@ static void cv_counts(void)
     }
 }
 
+void fx_hold(int channel, const float *volts)
+{
+    int16_t *row = ta_cv_counts + TA_HOLD_ROW(channel);
+
+    for (int ch = 0; ch < CHANNELS; ch++) {
+        for (int r = 0; r < 3; r++) {
+            float c = volts[ch * 3 + r] * (EQ_CV_COUNTS_FULL / 5.0f);
+
+            row[r * CHANNELS + ch] = (int16_t)(c < -32768.0f ? -32768.0f : c > 32767.0f ? 32767.0f : c);
+        }
+    }
+    __asm__ volatile("dmb" ::: "memory");
+    ta_hold_on |= (u8)(1u << channel);
+    ta_hold_gen++;
+}
+
+void fx_hold_release(int channel)
+{
+    ta_hold_on &= (u8)~(1u << channel);
+    ta_hold_gen++;
+}
+
 int ta_pair_right(u32 channel)
 {
     return channel < CHANNELS && preset.ch[channel].mode == MODE_STEREO;
@@ -113,7 +195,7 @@ static void grain_poll(void)
         const struct channel_cfg *c = &preset.ch[ch];
         s32 v[GRAIN_FIELDS];
 
-        if (c->machine || c->mode == MODE_STEREO || !c->grain.value[GRAIN_ON]) {
+        if (!(c->s.zone[engine_status.zone[ch] & (ZONES - 1)].smp || preset_mixed(c)) || c->mode == MODE_STEREO || !c->grain.value[GRAIN_ON]) {
             grain_pub[ch].on = 0;
             continue;
         }
@@ -359,6 +441,9 @@ int fx_busy(uint8_t *lanes)
                  (eb[k] ? lanes4(eb[k]->group[g].mask) : 0u);
         }
         l |= m << (4 * g);
+    }
+    for (int k = 0; k < 2; k++) {
+        l |= (fb[k] ? fb[k]->zlanes : 0u) | (eb[k] ? eb[k]->zlanes : 0u);
     }
     *lanes = (uint8_t)l;
     return l || eq_mailbox.pending || eq_mailbox.remaining || filter_mailbox.pending;

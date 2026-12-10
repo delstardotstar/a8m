@@ -11,8 +11,8 @@ for f in "$here"/mnmd/src/*.cpp; do
     $inc -c "$f" -o "$tmp/$(basename "$f" .cpp).o"
 done
 cc -std=c99 -O1 -w $inc $(for d in "$here"/mdkit/src/*/*; do printf -- "-I%s " "$d"; done) \
-  "${SRC:-$here/tools/presets.c}" "$here/src/yml.c" "$here/src/r80law.c" "$here/src/r80_programs.c" \
-  "$here/src/r70law.c" "$here/src/r70_programs.c" "$here/tallent/eq_math.c" "$here/src/voices.c" \
+  "${SRC:-$here/tools/presets.c}" "$here/src/yml.c" "$here/src/preset.c" "$here/src/r80law.c" "$here/src/r80_programs.c" \
+  "$here/src/r70law.c" "$here/src/r70_programs.c" "$here/tallent/eq_math.c" "$here/src/voices.c" "$here/src/wavecvt.c" \
   "$here/src/sine_tables.c" "$here"/mdkit/src/*/*/*.c "$tmp"/*.o -lc++ -lm -o "$tmp/presets"
 mkdir -p "$out"
 "$tmp/presets" "$out"

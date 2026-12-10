@@ -4,6 +4,8 @@
 #include "mmu.h"
 #include "systime.h"
 #include "wav.h"
+#include "wavecvt.h"
+#include "wavelist.h"
 
 #include <string.h>
 
@@ -35,7 +37,7 @@ static uint32_t seen[SAMPLES_MAX / 32];
 static int rescan;
 static DIR fdir;
 static int fdir_ok;
-static uint32_t pool_used;
+static uint32_t pool_used, aux_bytes;
 static int take_open;
 static char dir[FF_LFN_BUF + 4];
 static int stalled, nomem, bad;
@@ -103,6 +105,49 @@ int samples_name_cmp(const char *a, const char *b)
         b++;
     }
     return lower((unsigned char)*a) - lower((unsigned char)*b);
+}
+
+int samples_name_natural(const char *a, const char *b)
+{
+    for (;;) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+
+        if (x >= '0' && x <= '9' && y >= '0' && y <= '9') {
+            const char *ea = a, *eb = b;
+            size_t na, nb;
+
+            while (*a == '0') {
+                a++;
+            }
+            while (*b == '0') {
+                b++;
+            }
+            ea = a;
+            eb = b;
+            while (*ea >= '0' && *ea <= '9') {
+                ea++;
+            }
+            while (*eb >= '0' && *eb <= '9') {
+                eb++;
+            }
+            na = (size_t)(ea - a);
+            nb = (size_t)(eb - b);
+            if (na != nb) {
+                return na < nb ? -1 : 1;
+            }
+            for (; a < ea; a++, b++) {
+                if (*a != *b) {
+                    return *a - *b;
+                }
+            }
+            continue;
+        }
+        if (!x || lower(x) != lower(y)) {
+            return lower(x) - lower(y);
+        }
+        a++;
+        b++;
+    }
 }
 
 static int before(int i, int j)
@@ -284,6 +329,7 @@ void samples_reset(const char *folder, const void *d)
         crc_init();
     }
     close_open();
+    samples_points_end();
     count = 0;
     /* Previews outlive a folder, their memory doesn't: load them again. */
     for (int i = SAMPLES_MAX; i < SAMPLES_MAX + SAMPLE_PREVIEWS; i++) {
@@ -305,6 +351,8 @@ void samples_reset(const char *folder, const void *d)
         fdir = *(const DIR *)d;
     }
     pool_used = 0;
+    aux_bytes = 0;
+    wavelist_pool_reset();
     stalled = nomem = bad = 0;
     last_error = 0;
     read_bytes = read_us = 0;
@@ -400,15 +448,20 @@ static int open_file(FIL *f, const struct sample *s)
     return f_open(f, p, FA_READ) == FR_OK;
 }
 
+static int hdr_fault;
+
 static uint32_t fil_read(void *ctx, uint32_t off, void *buf, uint32_t n)
 {
     UINT got = 0;
 
     if (f_lseek((FIL *)ctx, off) != FR_OK || f_read((FIL *)ctx, buf, n, &got) != FR_OK) {
+        hdr_fault = 1;
         return 0;
     }
     return got;
 }
+
+static const char open_err[] = "CAN'T OPEN WAV";
 
 static void set_bad(struct sample *s, const char *why)
 {
@@ -425,13 +478,14 @@ static void read_header(struct sample *s)
     const char *e;
 
     if (!open_file(&f, s)) {
-        set_bad(s, "CAN'T OPEN WAV");
+        set_bad(s, open_err);
         return;
     }
+    hdr_fault = 0;
     e = wav_parse(fil_read, &f, (uint32_t)f_size(&f), &w);
     f_close(&f);
     if (e) {
-        set_bad(s, e);
+        set_bad(s, hdr_fault ? open_err : e);
         return;
     }
     s->state = SMP_HEADER;
@@ -442,6 +496,7 @@ static void read_header(struct sample *s)
     s->rate = w.rate;
     s->frames = w.frames;
     s->data_off = w.data_off;
+    s->frame_points = w.frame_points;
 }
 
 static uint32_t plane_bytes(const struct sample *s)
@@ -501,7 +556,7 @@ static int start(int i)
         s->plane[1] = s->plane[0];
     }
     if (!open_file(&fil, s)) {
-        set_bad(s, "CAN'T OPEN WAV");
+        set_bad(s, open_err);
         return 0;
     }
     s->pool_off = pool_used;
@@ -808,6 +863,7 @@ uint32_t samples_lost(void)
             held += samples_need(i);
         }
     }
+    held += aux_bytes;
     return held < pool_used ? pool_used - held : 0;
 }
 
@@ -825,7 +881,157 @@ void samples_repack(void)
         }
     }
     pool_used = 0;
+    aux_bytes = 0;
+    wavelist_pool_reset();
     nomem = 0;
+}
+
+uint8_t *samples_aux(uint32_t bytes)
+{
+    uint8_t *p;
+
+    bytes = (bytes + 63u) & ~63u;
+    if (take_open || bytes > samples_pool_size() - pool_used) {
+        return 0;
+    }
+    p = POOL + pool_used;
+    pool_used += bytes;
+    aux_bytes += bytes;
+    return p;
+}
+
+void samples_aux_release(uint8_t *p, uint32_t bytes)
+{
+    bytes = (bytes + 63u) & ~63u;
+    if (p + bytes == POOL + pool_used && aux_bytes >= bytes) {
+        pool_used -= bytes;
+        aux_bytes -= bytes;
+    }
+}
+
+int samples_ref_missing(const char *name)
+{
+    size_t n = strlen(name);
+    int i = samples_find(name);
+    struct sample *s;
+
+    if (i < 0 || samples[i].state == SMP_MISSING) {
+        return samples_ref(name);
+    }
+    if (n > SAMPLE_NAME_LEN || count >= SAMPLES_MAX) {
+        return -1;
+    }
+    s = &samples[count];
+    memset(s, 0, sizeof(*s));
+    memcpy(s->name, name, n + 1);
+    s->state = SMP_MISSING;
+    dpos[count] = NOPOS;
+    stamp[count] = 0;
+    PUBLISH();
+    return count++;
+}
+
+/* ---- Points for the wave machines ---- */
+
+#define PBUF 16384u
+static FIL pfil;
+static int popen = -1, pfault;
+static uint32_t ppos;
+static uint8_t pbuf[PBUF] __attribute__((aligned(CACHE_LINE)));
+
+int samples_points_begin(int i)
+{
+    samples_points_end();
+    pfault = 0;
+    if (!samples_valid(i) || samples[i].state < SMP_HEADER || samples[i].state > SMP_NOMEM || !samples[i].frames) {
+        return 0;
+    }
+    if (!open_file(&pfil, &samples[i])) {
+        pfault = 1;
+        return 0;
+    }
+    popen = i;
+    ppos = 0;
+    return samples_points_seek(0);
+}
+
+int samples_points_seek(uint32_t point)
+{
+    const struct sample *s;
+
+    if (popen < 0) {
+        return 0;
+    }
+    s = &samples[popen];
+    if (point >= s->frames) {
+        return 0;
+    }
+    if (f_lseek(&pfil, s->data_off + point * s->block) != FR_OK) {
+        pfault = 1;
+        return 0;
+    }
+    ppos = point;
+    return 1;
+}
+
+uint32_t samples_points_next(float *out, uint32_t n)
+{
+    const struct sample *s;
+    uint32_t done = 0;
+
+    if (popen < 0) {
+        return 0;
+    }
+    s = &samples[popen];
+    n = n < s->frames - ppos ? n : s->frames - ppos;
+    while (done < n) {
+        uint32_t take = n - done < PBUF / s->block ? n - done : PBUF / s->block, got;
+        UINT br = 0;
+
+        if (f_read(&pfil, pbuf, take * s->block, &br) != FR_OK) {
+            pfault = 1;
+            break;
+        }
+        got = br / s->block;
+        for (uint32_t k = 0; k < got; k++) {
+            out[done + k] = wave_point(pbuf + k * s->block, s->channels, s->bits, s->is_float);
+        }
+        done += got;
+        ppos += got;
+        if (got < take) {
+            pfault = 1;
+            break;
+        }
+    }
+    return done;
+}
+
+int samples_points_fault(void)
+{
+    return pfault;
+}
+
+int samples_open_failed(int i)
+{
+    return samples_valid(i) && samples[i].state == SMP_BAD && samples[i].err == open_err;
+}
+
+void samples_reprobe(int i)
+{
+    struct sample *s = &samples[i];
+
+    if (samples_valid(i) && !s->ram_only && !s->path && (s->state == SMP_HEADER || s->state == SMP_BAD)) {
+        s->state = SMP_FOUND;
+        s->err = 0;
+    }
+}
+
+void samples_points_end(void)
+{
+    if (popen >= 0) {
+        f_close(&pfil);
+        popen = -1;
+    }
 }
 
 int samples_probe(int i)

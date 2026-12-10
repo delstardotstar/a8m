@@ -1038,7 +1038,7 @@ void rec_poll(void)
         uint8_t need = 0;
         for (int c = 0; c < CHANNELS; c++) {
             uint8_t src = preset.ch[c].s.pm_source;
-            need |= !preset.ch[c].machine && (src == PM_LEFT || src == PM_RIGHT);
+            need |= !preset_machine(&preset.ch[c]) && (src == PM_LEFT || src == PM_RIGHT);
         }
         const struct mix_settings *mx = mix_now();
         need |= mx->delay_tempo == MIX_TEMPO_CV && mx->delay_clk_src >= MIX_CLK_INPUT_L;

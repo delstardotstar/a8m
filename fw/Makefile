@@ -31,11 +31,13 @@ MNMD_OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(MNMD_SRCS))
 # Vendored FatFs, built with its own (relaxed) warnings.
 FATFS_OBJS := $(BUILD)/fatfs/ff.o $(BUILD)/fatfs/ffunicode.o
 
-# fw/VERSION holds the release version. A clean tree at tag v<VERSION> builds
-# as that version; anything else is <VERSION>-dev+<hash>[.dirty].
+# fw/VERSION holds the release version. A clean tree at tag v<VERSION>, or a
+# clean tree built with SHIP=1 (the release image, built before the tag exists),
+# builds as that version; anything else is <VERSION>-dev+<hash>[.dirty].
 SEMVER := $(shell cat VERSION)
 HASH := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet HEAD 2>/dev/null; [ $$? = 1 ] && echo .dirty)
-TAGGED := $(shell git tag --points-at HEAD 2>/dev/null | grep -qx 'v$(SEMVER)' && echo yes)
+TAGGED := $(if $(SHIP),yes,$(shell git tag --points-at HEAD 2>/dev/null | grep -qx 'v$(SEMVER)' && echo yes))
+$(if $(and $(SHIP),$(findstring .dirty,$(HASH))),$(error SHIP=1 needs a clean tree (commit first)))
 VERSION := $(if $(and $(TAGGED),$(if $(findstring .dirty,$(HASH)),,yes)),$(SEMVER),$(SEMVER)-dev+$(HASH))
 RELEASE := $(if $(filter $(SEMVER),$(VERSION)),1,0)
 

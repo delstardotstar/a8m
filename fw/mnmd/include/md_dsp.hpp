@@ -228,8 +228,10 @@ struct Clip {
 struct Common {
     u32 closed_hats;   // closed hats started so far
     u32 strikes;       // notes started by machines that vary hit to hit (a seed)
-    u32 previous_pitch;// the pitch of the note started last (SID-6581's MSRC = PRCH)
-    u32 reserved[1];
+    u32 source_pitch;  // the previous channel's pitch increment, 0 if none (SID-6581's MSRC = PRCH)
+    u32 trigger_at;    // the frame of the next block a synth's trigger lands on (0: the block's start)
+    i32 env;           // the channel's amp envelope level (Q31) for voices that read it; -1 until a synth host sets it (a trigger sees the level before it)
+    i32 env_after;     // the level the trigger leaves it at, which render sees from the trigger on
 };
 
 // The SDK's output contract: never beyond half scale.

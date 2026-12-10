@@ -8,10 +8,95 @@ Its SDK headers: https://github.com/etcetc000/open-xy at
 b7a9d2851efb62960da14cd12b5e22433493d367 (MIT, LICENSE.open-xy):
   include/opxy/types.hpp audio.hpp q31.hpp                  <- sdk/include/opxy/
 
-Unmodified except q31.hpp: __arm__ paths for multiply (64-bit product >> 31,
-the portable path's floor without its division) and add (qadd). Same results
-as upstream's portable path (emu/voicecost.py checks against it).
+q31.hpp: __arm__ paths for multiply (64-bit product >> 31, the portable
+path's floor without its division) and add (qadd). Same results as
+upstream's portable path (emu/voicecost.py checks against it).
+
+Behaviour changes, toward the Monomachine's raw machines (emu/voicecost.py
+reports these voices as DIFFERS against upstream; that is expected):
+  fmp.hpp       FM+STAT 1FIN scales M1's ratio by 1 + (v - 64) / 256 (was
+                an offset of (v - 64) / 256). Listed ratios (STAT, PAR) step
+                at floor((v + 1/2) x 24 / 128) (6 values moved). Phases run
+                on across notes: a trigger restarts only the envelopes (and
+                DYN's 1FEN/1VEN); reset() starts every phase at 0 and clears
+                the swing ramps (the fitted start phases are gone).
+  gnd_sin.hpp   The sine runs on across notes; only reset() zeroes it.
+  sid_6581.hpp  Two biquads (-2.9 dB peak at 4.6 kHz, low-pass at 13 kHz
+                Q 1.1) replace the two 6 kHz one-poles. The pulse is
+                -1, then +1 for (1 - w) / 2 of the cycle (mean -w; PW 64 a
+                spike train, no longer silent). MSRC at CH1-CH8 takes
+                that channel's pitch (md::Common::source_pitch, set by
+                the engine), else MFRQ's; no longer the previous note.
+                MIX (WAVE 77-102) is a 6581 pulse+saw combined wave (PW 0xB80)
+                from a pulldown model of the chip, tabulated once at boot
+                (mnmd_tables_init; 12 bits of phase, the top 8 bits of the result,
+                DC removed). The model's parameters are published
+                measurements of a real chip (libresidfp / combined-waveforms
+                fits, facts, not code); the implementation is fresh from a
+                prose description, no GPL source used.
+  gnd_nois.hpp  Rewritten as the raw machine: white / pink / brown faded by
+                RED, key and TUNE independent, ST +3 dB whatever STON, a
+                10 Hz high-pass on brown. RES (ours) is out of the path at 0.
+                FM+ and SID take a trigger at a frame inside the block
+                (md::Common::trigger_at, set by src/voice.hpp's replay):
+                the frames before it come out as without it.
+  swave.hpp     Rewritten as the raw machines (specs 11-15). Oscillators run on
+                across notes (reset() starts them; a trigger does nothing, PULSE
+                clears its PW sweep when PWRS >= 64 at the next render; sweep
+                starts at 0, no owner term). Steps are 16-tap band-limited
+                (Kaiser sinc, 512 positions, built at boot by mnmd_tables_init)
+                into a block buffer; SAW: leaky integrator at 85.8 Hz x
+                2.0657^((n-60)/12) then a second high-pass (423.6 Hz x 2^(1.4 per
+                octave) to note 84, the measured table above), SUBX alternating
+                main step heights, SUB1 = SUB2 law; PULSE: integrator, one
+                high-pass at 0.388 f0, duty 1% + 98% of the folded PW + sweep;
+                ENS: half-pitch two-step voices (WAVE, PW), integrator at 82.9 Hz
+                x 2.0657^((n-60)/12), 5.66 Hz high-pass. No low-pass in any;
+                ENS's chorus is ours (voices/ens_chorus.hpp, shared with
+                DP-DENS): the Monomachine's ENS/DENS stage from a static decode
+                of its OS (24-bit integer words, 16-sample blocks, a 64-block wet
+                mute, a one-block-lag CHRL smoother, the CHRW cross-feed, an
+                integer LFO of 5.0 s), folded to mono at the centre pan gain
+                0x5a7917. Setup on the first trigger after init; asleep, the
+                stage runs on silence. Phases start as a step on the first sample.
+                While the voice sleeps, idle() keeps the oscillators, PULSE's
+                sweep and ENS's chorus stage running. ENS keeps one phase slot per
+                oscillator (one not rendered still advances); PULSE's
+                integrator is bounded at +-2^30.
+  md_dsp.hpp    md::Common::previous_pitch is now source_pitch, reserved[0]
+                trigger_at, then env (the channel's amp envelope level, -1
+                until a synth host sets it; only VO-6 reads it) and env_after
+                (the level a trigger leaves it at).
+  vo_6.hpp      Rewritten from the Monomachine's measured vowel path (no upstream
+                code kept; emu/voicecost.py reports DIFFERS): band-limited
+                glottal pulses, four 50/75/100/150 Hz constant-peak-gain
+                formants, an RMS level follower, the output EQ, MM's 21
+                consonant programs as constants, and a trigger that restarts
+                only the envelopes (MNMD_FREE_SYNTH). The pitch stays exact
+                (MM's whole-hertz truncation is not copied). Reads the
+                channel envelope's level (VF_ENV_IN, set_env).
+  vo_6_tables.hpp  Ours, generated by fw/tools/vo6tables.py: the pulse kernel
+                (0.5 sinc times a Blackman window, 513 values).
+
+Behaviour changes (2026-11-17, to match the Machinedrum; emu/voicecost.py
+reports DIFFERS for these three since):
+  voices/gnd_sn.hpp gnd_ns.hpp: DEC (SN, NS) and RDEC (SN, per 32 samples)
+    are the Machinedrum's decay multiplier at index 4 x knob, from the
+    shared curve in fw/mdkit/include/mdkit_laws.h (no 24 s cap, no RDEC
+    hold, NS DEC 0 a 0.5 ms tick); SN starts at 1 - 8/2^23, NS at 0x7ffcb9.
+  voices/gnd_im.hpp: the steps are positive.
+
+GND optional (2026-12-05):
+  voices/gnd_im.hpp: the four controls are captured at the hit's first render; the output is the raw steps (no roll-off or high-passes), plus a 10 Hz DC blocker of ours (the Machinedrum's output is AC-coupled). The blocker is continuous: its state survives retriggers and is cleared only at init; the latching check passes with it removed from the source, and the raw check does too.
+  voices/gnd_ns.hpp: the noise is s(n+1) = s(n) + s(n-1) mod 2^24 from (0, 1), seeded once per voice, exact; ours skips 31 terms at seeding so the first hit is not the Machinedrum's fade-in (its spec check passes only with that skip removed from the source); a nonzero mdkit_noise_salt (a Stereo/Right voice) skips further so a pair's noise decorrelates.
+  src/voices.c: GND-NS trim 2.1957 -> 2.3268 (levels.sh rule; the default hit's peak depends on the noise realisation); GND-IM 1.5210.
+  src/mm.cpp: control defaults are Monomachine OS 1.32B (2026-12-06), not MNMD's; gains in src/voices.c re-derived by the levels.sh rule.
 
 src/ is ours: voice.hpp wraps a module as an mdkit_voice (drums) or a
 pitched_voice (synths), gnd.cpp lists the GND machines, mm.cpp the
 Monomachine ones, common.cpp holds what all modules share.
+
+mnmd/src/dpro.cpp is ours (the WAVE family, not from upstream); it includes voices/swave.hpp for
+SW-ENS's interval law and chorus (voices/ens_chorus.hpp).
+DP-DENS deviates from the Monomachine on purpose: the sum is scaled by 1/sqrt(N) for the N
+oscillators sounding (N = 1 is unchanged), ramped over a block when N changes.

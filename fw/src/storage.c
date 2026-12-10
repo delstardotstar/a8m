@@ -34,6 +34,7 @@ struct slot {
     uint8_t changed;        /* p != saved; not kept up to date for the live slot */
     uint8_t keep_gone;      /* kept lines didn't fit the arena: re-read the file */
     uint8_t force;          /* unsaved although p == saved (a sample renamed or erased) */
+    uint8_t wcut;           /* the file's wave list lost names (1) or cut long ones (2); a save writes it so */
     const struct yml_keep *keep;
     struct preset p, saved;
 };
@@ -190,6 +191,7 @@ static void set_live(const struct preset *p)
 
     __asm__ volatile("mrs %0, cpsr\n cpsid i" : "=r"(f) :: "memory");
     preset = *p;
+    engine_relatch();
     __asm__ volatile("msr cpsr_c, %0" :: "r"(f) : "memory");
 }
 
@@ -230,6 +232,7 @@ static void slot_new(struct slot *s)
     s->keep = 0;
     s->keep_gone = 0;
     s->force = 0;
+    s->wcut = 0;
 }
 
 #define E_TOO_BIG   (-1)
@@ -262,14 +265,24 @@ static int load_slot(int n)
 
     if (r == FR_OK && yml_parse(filebuf, len, &s->saved, scratch) == YML_OK) {
         static struct yml_samples names;
+        static struct yml_waves waves;
         uint32_t size = (uint32_t)YML_KEEP_SIZE(scratch->used);
         uint32_t need = (size + 7u) & ~7u;
 
         yml_samples(scratch, &names);
+        yml_parse_waves(filebuf, len, &waves);
+        s->wcut = (uint8_t)((waves.lost ? 1 : 0) | (waves.cut ? 2 : 0));
         for (int c = 0; c < CHANNELS; c++) {
+            struct channel_cfg *ch = &s->saved.ch[c];
+
             for (int z = 0; z < YML_ZONES; z++) {
-                s->saved.ch[c].s.zone[z].smp =
-                    (uint16_t)(names.name[c][z][0] ? samples_ref(names.name[c][z]) + 1 : 0);
+                ch->s.zone[z].smp = (uint16_t)(names.name[c][z][0] ? samples_ref(names.name[c][z]) + 1 : 0);
+            }
+            ch->nwave_files = waves.count[c];
+            for (int k = 0; k < WAVE_FILES_MAX; k++) {
+                int i = k < waves.count[c] && waves.name[c][k][0] ? samples_ref(waves.name[c][k]) : -1;
+
+                ch->wave_files[k] = (uint16_t)(i + 1);
             }
         }
         smp_idle = 0;
@@ -1247,7 +1260,7 @@ static void del_step(uint32_t t0)
 
 /* ---- Sample import: files from anywhere on the card into the folder ---- */
 
-#define IMP_MAX         64
+#define IMP_MAX         256
 #define IMP_DIR         200
 #define IMP_CMP         (16u << 10)
 #define BENT_MAX        16384
@@ -1413,6 +1426,11 @@ int storage_import_start(void)
     storage_error = 0;
     imp_err = 0;
     return 1;
+}
+
+const char *storage_import_name(int idx)
+{
+    return idx >= 0 && idx < nimp ? imps[idx].name : "";
 }
 
 int storage_import_result(int idx)
@@ -2174,7 +2192,7 @@ static int read_headers(uint32_t t0)
             continue;
         }
         for (int c = 0; c < CHANNELS; c++) {
-            for (int z = 0; z < YML_ZONES && !p->ch[c].machine; z++) {
+            for (int z = 0; z < YML_ZONES; z++) {
                 int i = p->ch[c].s.zone[z].smp - 1;
 
                 if (i >= 0 && samples[i].state == SMP_FOUND) {
@@ -2209,9 +2227,6 @@ static int next_sample(void)
             continue;
         }
         for (int c = 0; c < CHANNELS; c++) {
-            if (p->ch[c].machine) {
-                continue;
-            }
             for (int z = 0; z < YML_ZONES; z++) {
                 int i = p->ch[c].s.zone[z].smp - 1;
                 if (i >= 0 && (samples[i].state == SMP_HEADER || samples[i].state == SMP_LOADING)) {
@@ -2237,7 +2252,7 @@ static void sample_progress(void)
             continue;
         }
         for (int c = 0; c < CHANNELS; c++) {
-            for (int z = 0; z < YML_ZONES && !p->ch[c].machine; z++) {
+            for (int z = 0; z < YML_ZONES; z++) {
                 int i = p->ch[c].s.zone[z].smp - 1;
                 const struct sample *m;
 
@@ -2503,6 +2518,7 @@ int storage_put(int n, const struct preset *p)
         slot_new(s);
     }
     was = s->changed;
+    s->wcut = 0;
     s->p = *p;
     now = differs(s, &s->p);
     changed_others += now - was;
@@ -2557,6 +2573,16 @@ static void take_live(int n)
     load_live(&s->p);
     engine_auto_trigger();
     smp_idle = 0;
+}
+
+static const char *wcut_text(unsigned f)
+{
+    return f & 1 ? "WAVE LIST TOO LONG" : f & 2 ? "WAVE NAME TOO LONG" : 0;
+}
+
+const char *storage_wave_note(int n)
+{
+    return n >= 1 && n <= PRESET_SLOTS && slots[n].state == SLOT_READY ? wcut_text(slots[n].wcut) : 0;
 }
 
 int storage_select(int n)
@@ -2660,6 +2686,7 @@ int storage_save(int n)
     d->on_card = 1;
     d->changed = 0;
     d->force = 0;
+    d->wcut = 0;
     d->saved = preset;
     d->p = preset;
     return 1;
@@ -2740,6 +2767,7 @@ static char xnames[PRESET_SLOTS + 1][PRESET_NAME_LEN + 1];
 static uint8_t xnamed[PRESET_SLOTS + 1];
 static struct preset xp;
 static struct yml_samples xsamp;
+static struct yml_waves xwave;
 static int xp_slot;
 
 static int xread(int n)
@@ -2758,6 +2786,7 @@ static int xread(int n)
         return 0;
     }
     yml_samples(scratch, &xsamp);
+    yml_parse_waves(filebuf, len, &xwave);
     return 1;
 }
 
@@ -2857,6 +2886,11 @@ int storage_sample_used(int i)
         for (int c = 0; c < CHANNELS; c++) {
             for (int z = 0; z < ZONES; z++) {
                 if (p->ch[c].s.zone[z].smp == i + 1) {
+                    return 1;
+                }
+            }
+            for (int k = 0; k < p->ch[c].nwave_files; k++) {
+                if (p->ch[c].wave_files[k] == i + 1) {
                     return 1;
                 }
             }
@@ -2992,6 +3026,11 @@ int storage_sample_rename(int i, const char *to)
                         mark_slot(n);
                     }
                 }
+                for (int k = 0; k < p->ch[c].nwave_files; k++) {
+                    if (p->ch[c].wave_files[k] == i + 1) {
+                        mark_slot(n);
+                    }
+                }
             }
         }
     }
@@ -2999,9 +3038,32 @@ int storage_sample_rename(int i, const char *to)
     return 1;
 }
 
+/* Wave-list entries of file `from` (samples[] index + 1) come to name the file `name` instead, as a
+ * missing one (*named: its index, made on first use; no table room leaves the slot silent). */
+static int rename_waves(struct preset *p, unsigned from, const char *name, int *named)
+{
+    int n = 0;
+
+    for (int c = 0; c < CHANNELS; c++) {
+        for (unsigned k = 0; k < p->ch[c].nwave_files; k++) {
+            if (p->ch[c].wave_files[k] == from) {
+                if (*named < 0) {
+                    *named = samples_ref(name);
+                }
+                if (*named >= 0) {
+                    p->ch[c].wave_files[k] = (uint16_t)(*named + 1);
+                    n++;
+                }
+            }
+        }
+    }
+    return n;
+}
+
 int storage_sample_erase(int i)
 {
     FRESULT r;
+    char name[SAMPLE_NAME_LEN + 1];
 
     if (!folder_ready() || !samples_valid(i) || i >= SAMPLES_MAX) {
         return 0;
@@ -3013,13 +3075,16 @@ int storage_sample_erase(int i)
         storage_error = ferr(r);
         return 0;
     }
+    scopy(name, samples[i].name, sizeof(name));
     samples_forget(i);
     if (smp_cur == i) {
         smp_cur = -1;
     }
     loaded_all();
+    /* A wave list keeps its slot and name for an erased file, as for a missing one. */
     for (int n = 1; n <= PRESET_SLOTS; n++) {
         struct slot *s = &slots[n];
+        int named = -1;
 
         if (s->state != SLOT_READY) {
             continue;
@@ -3028,14 +3093,28 @@ int storage_sample_erase(int i)
             static struct preset q;
 
             q = preset;
-            if (preset_drop_sample(&q, (unsigned)i + 1)) {
+            int w = rename_waves(&q, (unsigned)i + 1, name, &named);
+            int dropped = preset_drop_sample(&q, (unsigned)i + 1);
+
+            if (w || dropped) {
+                rename_waves(&s->saved, (unsigned)i + 1, name, &named);
                 preset_drop_sample(&s->saved, (unsigned)i + 1);
                 set_live(&q);
+            }
+            if (dropped) {
                 mark_slot(n);
             }
-        } else if (preset_drop_sample(&s->p, (unsigned)i + 1)) {
-            preset_drop_sample(&s->saved, (unsigned)i + 1);
-            mark_slot(n);
+        } else {
+            int w = rename_waves(&s->p, (unsigned)i + 1, name, &named);
+            int dropped = preset_drop_sample(&s->p, (unsigned)i + 1);
+
+            if (w || dropped) {
+                rename_waves(&s->saved, (unsigned)i + 1, name, &named);
+                preset_drop_sample(&s->saved, (unsigned)i + 1);
+            }
+            if (dropped) {
+                mark_slot(n);
+            }
         }
     }
     storage_error = 0;
@@ -3056,6 +3135,9 @@ int storage_sample_uses(int i)
         for (int c = 0; c < CHANNELS; c++) {
             for (int z = 0; z < ZONES; z++) {
                 n += p->ch[c].s.zone[z].smp == i + 1;
+            }
+            for (int k = 0; k < p->ch[c].nwave_files; k++) {
+                n += p->ch[c].wave_files[k] == i + 1;
             }
         }
     }
@@ -3115,9 +3197,19 @@ static int nbents;
 static DIR bdir;
 static char bpath[FF_LFN_BUF + 4];
 
+static int bnatural;
+
+void storage_bnatural(int on)
+{
+    bnatural = on;
+}
+
 static int bent_less(const struct bent *a, const struct bent *b)
 {
-    return a->dir != b->dir ? a->dir > b->dir : samples_name_cmp(a->name, b->name) < 0;
+    if (a->dir != b->dir) {
+        return a->dir > b->dir;
+    }
+    return (bnatural ? samples_name_natural(a->name, b->name) : samples_name_cmp(a->name, b->name)) < 0;
 }
 
 static void bents_sort(void)
@@ -3169,7 +3261,7 @@ int storage_bopen(const char *dir)
     for (uint32_t pos = d.dptr; f_readdir(&d, &fi) == FR_OK && fi.fname[0] && nbents < BENT_MAX; pos = d.dptr) {
         struct bent b;
 
-        if ((fi.fattrib & (AM_HID | AM_SYS)) || slen(fi.fname) > SAMPLE_NAME_LEN ||
+        if ((fi.fattrib & (AM_HID | AM_SYS)) || fi.fname[0] == '.' || slen(fi.fname) > SAMPLE_NAME_LEN ||
             ((fi.fattrib & AM_DIR) ? !icmp(fi.fname, "A8M") : !is_wav(fi.fname))) {
             continue;
         }
@@ -3204,6 +3296,26 @@ uint32_t storage_bsize(int i)
     return i >= 0 && i < nbents ? bents[i].size : 0;
 }
 
+int storage_bwav(int i, uint32_t *points, uint32_t *clm)
+{
+    struct wav_info w;
+    FIL f;
+    int ok;
+
+    if (i < 0 || i >= nbents || bents[i].dir) {
+        return 0;
+    }
+    imp_path(jp1, bpath, bents[i].name);
+    if (f_open(&f, jp1, FA_READ) != FR_OK) {
+        return 0;
+    }
+    ok = !wav_parse(imp_read_cb, &f, (uint32_t)f_size(&f), &w);
+    f_close(&f);
+    *points = w.frames;
+    *clm = w.frame_points;
+    return ok;
+}
+
 int storage_bpreview(int i)
 {
     if (i < 0 || i >= nbents || bents[i].dir) {
@@ -3215,4 +3327,19 @@ int storage_bpreview(int i)
 const char *storage_xsample(int ch, int z)
 {
     return xsamp.name[ch][z];
+}
+
+const char *storage_xwave_note(void)
+{
+    return wcut_text((xwave.lost ? 1u : 0u) | (xwave.cut ? 2u : 0u));
+}
+
+int storage_xwaves(int ch)
+{
+    return xwave.count[ch];
+}
+
+const char *storage_xwave(int ch, int k)
+{
+    return xwave.name[ch][k];
 }

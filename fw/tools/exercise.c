@@ -78,7 +78,7 @@ static void loop(int c, int smp, int cents)
 {
     struct channel_cfg *ch = &p.ch[c - 1];
 
-    ch->machine = 0;
+    preset_set_machine(ch, 0);
     ch->s.play_mode = PLAY_ONESHOT;
     ch->s.loop_mode = LOOP_NORMAL;
     ch->s.zone[0].smp = (uint16_t)smp;
@@ -108,7 +108,7 @@ static void wire_channel(int c)
 /* Pitch-tagged controls on A, timbre and mod on B, envelope and level on C. */
 static void wire_voice(int c)
 {
-    const struct voice_desc *v = voices[p.ch[c - 1].machine];
+    const struct voice_desc *v = voices[preset_machine(&p.ch[c - 1])];
     static const int jack_of[] = { [TAG_PITCH] = A, [TAG_ENV] = C, [TAG_TIMBRE] = B, [TAG_MOD] = B, [TAG_LEVEL] = C };
     static const int amt_of[] = { [TAG_PITCH] = 40, [TAG_ENV] = 50, [TAG_TIMBRE] = 60, [TAG_MOD] = 60, [TAG_LEVEL] = 50 };
 
@@ -119,7 +119,7 @@ static void wire_voice(int c)
 
 static void wire(int c)
 {
-    if (p.ch[c - 1].machine) {
+    if (preset_machine(&p.ch[c - 1])) {
         wire_voice(c);
     }
     wire_channel(c);
@@ -129,9 +129,7 @@ static void stereo_pair(int c, int smp)
 {
     struct channel_cfg *r = &p.ch[c];
 
-    if (p.ch[c - 1].machine) {
-        m(c + 1, p.ch[c - 1].machine);
-    } else {
+    if (!preset_machine(&p.ch[c - 1])) {
         loop(c + 1, smp, p.ch[c - 1].pitch);
     }
     r->mode = MODE_STEREO;
@@ -160,7 +158,7 @@ static void emit(int slot)
 {
     if (getenv("EXERCISE_TRIG")) {
         for (int c = 0; c < CHANNELS; c++) {
-            p.ch[c].auto_trig = p.ch[c].mode != MODE_STEREO && (p.ch[c].machine || p.ch[c].s.zone[0].smp);
+            p.ch[c].auto_trig = p.ch[c].mode != MODE_STEREO && ZONE_LIVE(&p.ch[c].s.zone[0]);
         }
     }
     save(slot);
@@ -200,11 +198,13 @@ static void check(const char *dir)
             continue;
         }
         for (int c = 0; c < CHANNELS; c++) {
-            const struct channel_cfg *a = &all[i].ch[c], *b = &q.ch[c];
-            int same = a->machine == b->machine && a->mode == b->mode;
+            struct channel_cfg *a = &all[i].ch[c], *b = &q.ch[c];
+            int same = preset_machine(a) == preset_machine(b) && a->mode == b->mode;
 
             for (int d = 0; d < D_COUNT && same; d++) {
-                same = a->mod[d].src == b->mod[d].src && (!a->mod[d].src || a->mod[d].amt == b->mod[d].amt);
+                struct mod *ma = preset_mod(a, d), *mb = preset_mod(b, d);
+
+                same = ma->src == mb->src && (!ma->src || ma->amt == mb->amt);
             }
             for (int s = 0; s < SM_COUNT && same; s++) {
                 same = a->s.mod[s].src == b->s.mod[s].src;
@@ -214,8 +214,8 @@ static void check(const char *dir)
                 fprintf(stderr, "%s: channel %d differs after parse\n", path, c + 1);
                 bad = 1;
             }
-            if (b->machine) {
-                seen[b->machine] = 1;
+            if (preset_machine(b)) {
+                seen[preset_machine(b)] = 1;
             }
         }
         if (memcmp(all[i].mixfx, q.mixfx, sizeof(q.mixfx)) || all[i].reverb_unit != q.reverb_unit) {

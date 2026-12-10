@@ -12,9 +12,18 @@ struct grain_tuning;
 /* Audio IRQ: a sample channel's grain tuning (fw/tallent/grains.h), 0
  * while its grains are off (or it is a machine or Stereo/Right channel). */
 const struct grain_tuning *fx_grain(int channel);
+/* Audio IRQ: channel's HOLD ALL snapshot (the CV inputs in volts) for its
+ * EQ, filter, grain and send routes, until fx_hold_release. */
+void fx_hold(int channel, const float *volts);
+void fx_hold_release(int channel);
+extern volatile uint8_t ta_hold_on;     /* channels held by fx_hold */
 /* Main loop: publishes changed settings (and CV-moved ones) to the
  * renderer. */
 void fx_poll(void);
+/* The frame of the block at which a channel's zone changed, set by the
+ * engine; FX_ZONE_NONE: it did not. */
+#define FX_ZONE_NONE 0xff
+extern uint8_t fx_zone_frame[];
 /* Audio IRQ: whether fx_render must run this block, and the channels whose
  * filter or EQ runs (or fades); the others pass through untouched. */
 int fx_busy(uint8_t *lanes);

@@ -12,21 +12,21 @@
 
 static unsigned current;
 
-#define CHECK_MAGIC IMAGE_CHECK_MAGIC
 #define CHECK_SECTOR 512u
-#define CHECK_MAX_SECTORS 4096u
 
-/* Filled in after linking by tools/mkapp.py; volatile so the compiler reads
- * the patched values instead of using the initializer. */
-struct image_check {
+struct image_trailer {
     uint32_t magic;
     uint32_t sectors;
-    uint32_t sector_crc[CHECK_MAX_SECTORS];
-    uint32_t sector0[CHECK_SECTOR / 4];  /* reference copy, to show changed words */
+    uint32_t block_bytes;
     uint32_t total_crc;     /* of everything before this word */
 };
-_Static_assert(sizeof(struct image_check) == IMAGE_CHECK_BYTES, "image check block size");
-const volatile struct image_check image_check __attribute__((section(".imagecheck"), used)) = { CHECK_MAGIC, 0, { 0 }, { 0 }, 0 };
+/* Placed and sized by link.ld; mkapp.py fills them in after linking. The
+ * volatile reads see the patched values. */
+extern const volatile uint32_t __ic_table[];
+extern const volatile uint32_t __ic_sector0[];
+extern const volatile struct image_trailer __ic_trailer;
+extern const uint8_t __ic_sectors[];
+#define IC_SECTORS ((uint32_t)__ic_sectors)
 extern const uint8_t _start[];
 
 static uint32_t crc32(const uint8_t *p, uint32_t n)
@@ -66,53 +66,51 @@ static void image_damage_report(uint32_t block_bytes)
     oled_init();
     oled_clear(0);
     oled_text(2, 2, "IMAGE DAMAGED", rgb565(255, 60, 60), 1);
-    put_hex(line, image_check.magic, 8);
+    put_hex(line, __ic_trailer.magic, 8);
     oled_text(2, 12, "MAGIC", rgb565(120, 120, 120), 1);
     oled_text(40, 12, line, rgb565(255, 255, 255), 1);
-    put_hex(line, image_check.sectors, 2);
+    put_hex(line, __ic_trailer.sectors, 4);
     oled_text(2, 22, "SECTORS", rgb565(120, 120, 120), 1);
     oled_text(52, 22, line, rgb565(255, 255, 255), 1);
-    if (image_check.magic == CHECK_MAGIC && image_check.sectors <= CHECK_MAX_SECTORS) {
-        for (uint32_t i = 0; i < image_check.sectors; i++) {
-            uint32_t from = i * CHECK_SECTOR;
-            uint32_t to = from + CHECK_SECTOR < block_bytes ? from + CHECK_SECTOR : block_bytes;
-            if (crc32(_start + from, to - from) != image_check.sector_crc[i]) {
-                bad++;
-                if (y < OLED_H - 8) {
-                    put_hex(line, 0x80000000u + from, 8);
-                    oled_text(2, y, "BAD", rgb565(255, 190, 40), 1);
-                    oled_text(24, y, line, rgb565(255, 255, 255), 1);
-                    y += 9;
-                }
-            }
-        }
-        put_hex(line, (uint32_t)bad, 2);
-        oled_text(80, 22, "BAD", rgb565(120, 120, 120), 1);
-        oled_text(102, 22, line, rgb565(255, 255, 255), 1);
-        /* Changed words in sector 0: offset, expected, found. */
-        const volatile uint32_t *ram = (const volatile uint32_t *)_start;
-        int shown = 0, changed = 0;
-        y += 2;
-        for (uint32_t w = 0; w < CHECK_SECTOR / 4; w++) {
-            if (ram[w] == image_check.sector0[w]) {
-                continue;
-            }
-            changed++;
-            if (shown < 8 && y < OLED_H - 8) {
-                put_hex(line, w * 4, 3);
-                oled_text(2, y, line, rgb565(255, 190, 40), 1);
-                put_hex(line, image_check.sector0[w], 8);
-                oled_text(22, y, line, rgb565(120, 120, 120), 1);
-                put_hex(line, ram[w], 8);
-                oled_text(74, y, line, rgb565(255, 255, 255), 1);
+    for (uint32_t i = 0; i < IC_SECTORS; i++) {
+        uint32_t from = i * CHECK_SECTOR;
+        uint32_t to = from + CHECK_SECTOR < block_bytes ? from + CHECK_SECTOR : block_bytes;
+        if (crc32(_start + from, to - from) != __ic_table[i]) {
+            bad++;
+            if (y < OLED_H - 8) {
+                put_hex(line, 0x80000000u + from, 8);
+                oled_text(2, y, "BAD", rgb565(255, 190, 40), 1);
+                oled_text(24, y, line, rgb565(255, 255, 255), 1);
                 y += 9;
-                shown++;
             }
         }
-        put_hex(line, (uint32_t)changed, 3);
-        oled_text(2, OLED_H - 9, "WORDS CHANGED", rgb565(120, 120, 120), 1);
-        oled_text(86, OLED_H - 9, line, rgb565(255, 255, 255), 1);
     }
+    put_hex(line, (uint32_t)bad, 2);
+    oled_text(80, 22, "BAD", rgb565(120, 120, 120), 1);
+    oled_text(102, 22, line, rgb565(255, 255, 255), 1);
+    /* Changed words in sector 0: offset, expected, found. */
+    const volatile uint32_t *ram = (const volatile uint32_t *)_start;
+    int shown = 0, changed = 0;
+    y += 2;
+    for (uint32_t w = 0; w < CHECK_SECTOR / 4; w++) {
+        if (ram[w] == __ic_sector0[w]) {
+            continue;
+        }
+        changed++;
+        if (shown < 8 && y < OLED_H - 8) {
+            put_hex(line, w * 4, 3);
+            oled_text(2, y, line, rgb565(255, 190, 40), 1);
+            put_hex(line, __ic_sector0[w], 8);
+            oled_text(22, y, line, rgb565(120, 120, 120), 1);
+            put_hex(line, ram[w], 8);
+            oled_text(74, y, line, rgb565(255, 255, 255), 1);
+            y += 9;
+            shown++;
+        }
+    }
+    put_hex(line, (uint32_t)changed, 3);
+    oled_text(2, OLED_H - 9, "WORDS CHANGED", rgb565(120, 120, 120), 1);
+    oled_text(86, OLED_H - 9, line, rgb565(255, 255, 255), 1);
     oled_flush();
 }
 
@@ -123,14 +121,14 @@ uint32_t mlo_boot_value;
 
 void diag_check_image(void)
 {
-    const uint8_t *block = (const uint8_t *)&image_check;
-    const uint8_t *end = (const uint8_t *)&image_check.total_crc;
+    const uint8_t *block = (const uint8_t *)__ic_table;
+    const uint8_t *end = (const uint8_t *)&__ic_trailer.total_crc;
 
     mlo_boot_value = mlo_boot_word;
     mlo_boot_word = 0;
 
-    if (image_check.magic == CHECK_MAGIC &&
-        crc32(_start, (uint32_t)(end - _start)) == image_check.total_crc) {
+    if (__ic_trailer.magic == IMAGE_TRAILER_MAGIC &&
+        crc32(_start, (uint32_t)(end - _start)) == __ic_trailer.total_crc) {
         return;
     }
     image_damage_report((uint32_t)(block - _start));
@@ -394,7 +392,7 @@ static void r_voice(void)
     if (t < DT_IRQ_SAMPLER || t > DT_IRQ_SV_BOUNDARY) {
         return;
     }
-    engine_diag((int)(diag_irq_tag & 7u), w);
+    engine_diag((int)(diag_irq_tag & 0xffffu), w);
     r_pair("VX", w[0], "VP", w[1]);
     r_pair("VL", w[2], "VF", w[3]);
 }

@@ -126,6 +126,10 @@ int storage_bcount(void);
 const char *storage_bname(int i);
 int storage_bisdir(int i);
 uint32_t storage_bsize(int i);
+/* Sort files in natural order (case-insensitive, digit runs by value) from the next storage_bopen on. */
+void storage_bnatural(int on);
+/* File entry i's header: its points and `clm ` frame size; 0 if it can't be read or used. */
+int storage_bwav(int i, uint32_t *points, uint32_t *clm);
 /* Entry i as a preview (samples_preview_at), -1 if it can't be used. */
 int storage_bpreview(int i);
 
@@ -138,6 +142,8 @@ void storage_import_clear(void);
 int storage_import_add(const char *dir, const char *name);
 int storage_import_start(void);
 int storage_import_result(int idx);
+/* The source name queue entry idx was added with. */
+const char *storage_import_name(int idx);
 /* Truncation (a job like import; the result stays until storage_job_clear):
  * frames [from, to) of sample i, in its format, written as a new file named
  * <name>T00.wav (T01...) that is added to the table, or over the sample's
@@ -162,6 +168,7 @@ void storage_sample_trimmed(int i, uint32_t from, uint32_t to, uint32_t old_fram
 #define SAMPLER_PROFILE 99      /* PROFILE_VOICE: 8 sample voices */
 #define SAMPLER_MOD_PROFILE 98  /* the same with audio-rate pitch/level CV routes */
 #define SAMPLER_PM_PROFILE 97   /* the same with phase mod, aliasing, smoothing, crossfades */
+#define ZONES_PROFILE 91        /* 8 channels x 4 zones (sample, TRX-BD, PI-SD, SW-SAW), ADVANCE */
 #define CARD_PROFILE 92         /* the front card's last folder and preset (emu/worst.py CARD=img) */
 /* Folder sample loading done, %, or -1 when nothing is loading. */
 int storage_samples_percent(void);
@@ -208,6 +215,14 @@ int storage_put(int slot, const struct preset *p);
 /* Name of zone z of channel ch in the preset last returned by
  * storage_xpreset ("" if none); the WAV is in the folder storage_xopen named. */
 const char *storage_xsample(int ch, int z);
+/* The same for a WAVE-family channel's wave list: how many names, and name k. */
+int storage_xwaves(int ch);
+/* "WAVE LIST TOO LONG" (names beyond 64 left out) or "WAVE NAME TOO LONG" (names cut to 47) for
+ * preset n as loaded from the card (cleared by a save), or for the preset storage_xopen read last;
+ * 0 if neither. The list is written as held, so saving makes the loss permanent. */
+const char *storage_wave_note(int n);
+const char *storage_xwave_note(void);
+const char *storage_xwave(int ch, int k);
 
 /* Writes the live preset to slot, which becomes the live slot (the old
  * one goes back to its saved version). */
